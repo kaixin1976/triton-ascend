@@ -1,15 +1,11 @@
 //===- StageCostModels.cpp - Per-stage analytical models -----------------===//
 
 #include "AscendModel/RouteModel/StageCostModels.h"
-#include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
-#include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
-#include "AscendModel/RouteModel/Models/StridedMemoryCostModel.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
 
+#include "AscendModel/RouteModel/Models/StridedShortCostModel.h"
 #include "AscendModel/RouteModel/Reduction/ReductionCostModel.h"
-#include "AscendModel/RouteModel/Transpose/TransposeCostModel.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
@@ -29,9 +25,7 @@
 #include <optional>
 #include <set>
 #include <system_error>
-#include <tuple>
 #include <type_traits>
-#include <utility>
 
 using namespace mlir;
 using namespace mlir::ascend;
@@ -79,23 +73,15 @@ static double selectWarpCurveValue(const std::map<int64_t, double> &curve,
   return selected->second;
 }
 
-// Within one evaluation, only the factor and dependent dot recurrence change
-// the rates derived from the same hardware profile.
-using SimtProfileCache = std::map<std::pair<int64_t, bool>, StageModeProfile>;
-
-static const StageModeProfile &resolveModeProfile(
-    const HardwareProfile &hardware, const StageImplementation &implementation,
-    bool dependentDotRecurrence, SimtProfileCache &simtProfiles) {
+/// Resolve occupancy-sensitive SIMT rates for one concrete implementation.
+static StageModeProfile
+resolveModeProfile(const HardwareProfile &hardware,
+                   const StageImplementation &implementation,
+                   bool dependentDotRecurrence) {
+  StageModeProfile resolved =
+      implementation.mode == StageMode::SIMD ? hardware.simd : hardware.simt;
   if (implementation.mode == StageMode::SIMD)
-    return hardware.simd;
-
-  const auto key =
-      std::make_pair(implementation.superblockFactor, dependentDotRecurrence);
-  auto [it, inserted] = simtProfiles.try_emplace(key, hardware.simt);
-  if (!inserted)
-    return it->second;
-
-  StageModeProfile &resolved = it->second;
+    return resolved;
   resolved.prefixScanWarpCount =
       std::max<int64_t>(1, hardware.baseSimtWarpCount);
 
@@ -164,19 +150,15 @@ static double controlBody(const StageResourceCycles &resources) {
          resources.divergence + resources.synchronization;
 }
 
-static double serialExecution(const StageResourceCycles &resources) {
-  return resources.scalar + resources.load + resources.store +
-         resources.atomic + resources.indirectLoadGroup +
-         resources.sharedLayout + resources.compute + resources.predicate +
-         resources.reduction + resources.shuffle + resources.dot;
-}
-
 static double serialBody(const StageResourceCycles &resources) {
+  const double execution =
+      resources.scalar + resources.load + resources.store + resources.atomic +
+      resources.indirectLoadGroup + resources.sharedLayout + resources.compute +
+      resources.predicate + resources.reduction + resources.shuffle +
+      resources.dot + controlBody(resources) + resources.spill;
   // Issue is a shared front-end throughput bound, not an extra instruction
   // stream.  Adding it to execution double-counts every instruction.
-  return std::max(serialExecution(resources) + controlBody(resources) +
-                      resources.spill,
-                  resources.issue);
+  return std::max(execution, resources.issue);
 }
 
 static bool permitsSimdOverlap(const LogicalStage &stage) {
@@ -276,348 +258,398 @@ accessShape(const StageMemoryAccess &access) {
   return std::make_pair(*elements * elementBytes, *elements);
 }
 
-static void mapContiguousMemoryCompletion(
-    const LogicalStage &stage, const StageWorkload &work,
-    const StageModeProfile &profile, StageMode mode, int64_t superblockFactor,
-    const HardwareProfile *hardwareProfile, bool allowContiguousModel,
-    StageResourceCycles &resources, LayoutCoverage &layout,
-    std::vector<const StageMemoryAccess *> &claimed,
-    std::vector<ContiguousOpDesc> *outContiguousOps) {
-  if (!allowContiguousModel || !hardwareProfile ||
-      !hardwareProfile->contiguousMemoryParameters ||
-      !ContiguousMemoryCostModel::isStageEligible(stage, resources))
-    return;
+static int64_t stridedElementAddress(const StridedAddressStats &stats,
+                                     int64_t flat) {
+  if (stats.cols <= 0)
+    return flat * stats.innerStrideBytes;
+  const int64_t row = flat / stats.cols;
+  const int64_t col = flat % stats.cols;
+  return row * stats.rowPitchBytes + col * stats.innerStrideBytes;
+}
 
-  std::vector<ContiguousOpDesc> claimedContig;
-  for (const StageMemoryAccess &access : work.memoryAccesses) {
-    if (llvm::is_contained(claimed, &access))
+StridedAddressStats
+describeStridedShortAddresses(const StageMemoryAccess &access,
+                              llvm::ArrayRef<int64_t> windows) {
+  StridedAddressStats stats;
+  auto shape = accessShape(access);
+  if (!shape || access.elementBits <= 0 || access.elementBits % 8 != 0)
+    return stats;
+  stats.elementBytes = access.elementBits / 8;
+  stats.elements = shape->second;
+  // A rank-one access has exactly one shape axis; the rank-two geometry below
+  // is the only part that needs a second axis.  Requiring two axes here would
+  // reject the whole rank-one half of the calibrated domain.
+  if (stats.elements <= 0 || access.shape.empty() ||
+      access.strides.size() < access.shape.size())
+    return stats;
+
+  if (access.effectiveRank() <= 1) {
+    stats.rows = 1;
+    stats.cols = stats.elements;
+    // A trailing singleton axis has stride 0, so take the pitch from the axis
+    // that actually varies.
+    int64_t innerStride = 0;
+    for (size_t axis = 0; axis < access.shape.size(); ++axis)
+      if (access.shape[axis] > 1 && access.strides[axis] &&
+          (innerStride == 0 || *access.strides[axis] < innerStride))
+        innerStride = *access.strides[axis];
+    stats.innerStrideBytes =
+        innerStride > 0 ? innerStride * stats.elementBytes : stats.elementBytes;
+    stats.rowPitchBytes = 0;
+  } else {
+    if (access.shape.size() < 2)
+      return stats;
+    stats.rows = access.shape[0];
+    stats.cols = access.shape[1];
+    stats.innerStrideBytes = !access.strides[1]
+                                 ? stats.elementBytes
+                                 : *access.strides[1] * stats.elementBytes;
+    stats.rowPitchBytes =
+        !access.strides[0] ? 0 : *access.strides[0] * stats.elementBytes;
+  }
+  if (stats.innerStrideBytes <= 0 || stats.cols <= 0)
+    return stats;
+  stats.spanBytes =
+      (stats.elements - 1) * stats.innerStrideBytes + stats.elementBytes;
+
+  for (int64_t window : windows) {
+    if (window <= 0)
       continue;
-    if (!ContiguousMemoryCostModel::isAccessEligible(access, profile))
+    std::map<int64_t, int64_t> counts;
+    std::map<int64_t, std::set<int64_t>> blockRows;
+    std::map<int64_t, std::map<int64_t, int64_t>> perRowCounts;
+    for (int64_t flat = 0; flat < stats.elements; ++flat) {
+      const int64_t address = stridedElementAddress(stats, flat);
+      const int64_t block = address / window;
+      const int64_t row = stats.cols > 0 ? flat / stats.cols : 0;
+      ++counts[block];
+      blockRows[block].insert(row);
+      ++perRowCounts[block][row];
+    }
+    int64_t maximum = 0;
+    int64_t squares = 0;
+    int64_t rowBlocksTotal = 0;
+    int64_t shared = 0;
+    int64_t maxRow = 0;
+    for (const auto &entry : counts) {
+      maximum = std::max(maximum, entry.second);
+      squares += entry.second * entry.second;
+      rowBlocksTotal += static_cast<int64_t>(blockRows[entry.first].size());
+      if (blockRows[entry.first].size() >= 2)
+        ++shared;
+      for (const auto &rowEntry : perRowCounts[entry.first])
+        maxRow = std::max(maxRow, rowEntry.second);
+    }
+    stats.maxPerBlock[window] = maximum;
+    stats.sumSquaresPerBlock[window] = squares;
+    stats.distinctBlocks[window] = static_cast<int64_t>(counts.size());
+    stats.rowBlocksSum[window] = rowBlocksTotal;
+    stats.sharedBlocks[window] = shared;
+    stats.maxPerRowBlock[window] = maxRow;
+  }
+
+  {
+    std::map<int64_t, std::set<int64_t>> linesPerKilo;
+    std::map<int64_t, std::set<int64_t>> rowsPerKilo;
+    for (int64_t flat = 0; flat < stats.elements; ++flat) {
+      const int64_t address = stridedElementAddress(stats, flat);
+      linesPerKilo[address / 1024].insert(address / 128);
+      rowsPerKilo[address / 1024].insert(stats.cols > 0 ? flat / stats.cols
+                                                        : 0);
+    }
+    for (const auto &entry : linesPerKilo)
+      stats.maxConc1k =
+          std::max(stats.maxConc1k, static_cast<int64_t>(entry.second.size()));
+    for (const auto &entry : rowsPerKilo)
+      stats.maxRowsPerKilo = std::max(
+          stats.maxRowsPerKilo, static_cast<int64_t>(entry.second.size()));
+  }
+
+  const int64_t waves = llvm::divideCeil(stats.elements, int64_t(32));
+  if (waves > 0) {
+    int64_t total = 0;
+    for (int64_t wave = 0; wave < waves; ++wave) {
+      std::set<int64_t> lines;
+      for (int64_t lane = 0; lane < 32; ++lane) {
+        const int64_t flat = wave * 32 + lane;
+        if (flat >= stats.elements)
+          break;
+        lines.insert(stridedElementAddress(stats, flat) / 128);
+      }
+      total += static_cast<int64_t>(lines.size());
+    }
+    stats.meanWarpLines =
+        static_cast<double>(total) / static_cast<double>(waves);
+  }
+  return stats;
+}
+
+/// Claim the StridedShort direct accesses of one Stage with the closed-form
+/// completion formulas, recording the usual receipts so the analytical
+/// fallback does not price the same bytes twice.
+///
+/// Guards:
+///   * StridedShort - the calibrated layout class.
+///   * masked       - admitted, except a SIMD store, which pays a destination
+///                    read-back and therefore has its own two slots.
+///   * no sync      - a synchronised Stage is not the measured pipeline.
+///
+/// A straight-line Stage is admissible too: the fits are per-iteration slopes,
+/// which stay defined without a loop to amortise them over.
+static void mapStridedShortMemoryCompletion(
+    const LogicalStage &stage, const StageWorkload &work,
+    const StageModeProfile &profile, StageResourceCycles &resources, bool simd,
+    LayoutCoverage &layout, std::vector<const StageMemoryAccess *> &claimed) {
+  if (profile.stridedShortCompletionFits.empty())
+    return;
+  if (stage.features.synchronizationCount != 0)
+    return;
+  // Static storage: binding an ArrayRef to a braced temporary is -Wdangling
+  // and the tree builds with -Werror.
+  static constexpr int64_t windowSizes[] = {64, 128, 256, 512, 1024};
+  const llvm::ArrayRef<int64_t> windows = windowSizes;
+  for (const StageMemoryAccess &access : work.memoryAccesses) {
+    if (access.count <= 0.0)
+      continue;
+    if (access.layoutClass() != StageMemoryAccess::LayoutClass::StridedShort)
+      continue;
+    // Masked accesses are admitted: the load and SIMT store fits were measured
+    // to be mask-invariant (the compaction form shows -0.6% masked versus
+    // unmasked), and the two SIMD store fits are masked-only slots, so no
+    // access can be priced by a fit that was swept under the other mask state.
+    if (!access.hasStaticLayout())
+      continue;
+    if (access.addressDependsOnLoadedIndex ||
+        access.addressHasNonAffineTensorComputation ||
+        access.addressHasTensorControlFlowSelection)
+      continue;
+    if (access.effectiveRank() > 2)
+      continue;
+    if (access.elementBits / 8 <= 0)
+      continue;
+    // describeStridedShortAddresses owns the element pitch, so both the domain
+    // check and the fit read the same number.
+    const auto stats = describeStridedShortAddresses(access, windows);
+    if (stats.elements <= 0)
+      continue;
+    // A unit inner stride is contiguous, not strided: that regime belongs to
+    // the wide/contiguous path, which these formulas do not describe.
+    if (stats.innerStrideBytes <= stats.elementBytes)
       continue;
     const auto shape = accessShape(access);
     if (!shape)
       continue;
-    claimedContig.push_back(ContiguousMemoryCostModel::describeOp(access));
+    // Geometry decides the slot; the mode is the only non-geometry input and
+    // travels as a bool, never as a name prefix.  This is the whole dispatch:
+    // a slot that owns this geometry is priced, and a geometry that no slot
+    // owns keeps the analytical fallback.
+    const auto formula = selectStridedShortFormula(access, stats, simd);
+    if (!formula)
+      continue;
+    auto fit = profile.stridedShortCompletionFits.find(
+        stringifyStridedShortFormula(*formula).str());
+    // Missing coefficients are missing data, not a reason to price the access
+    // with a different formula: skip it and let the fallback own the bytes.
+    if (fit == profile.stridedShortCompletionFits.end())
+      continue;
+    auto cycles = evaluateStridedShortCompletionFormula(
+        *formula, fit->second, stats, profile.activeWarpCount);
+    if (!cycles || *cycles <= 0.0)
+      continue;
+    const double total = *cycles * access.count;
+    const double warpInstructions =
+        access.count * llvm::divideCeil(shape->second, int64_t(32));
+    // Receipt for the masked strided copy mechanism: it must yield on any
+    // access this formula already priced, so the two mechanisms cannot both
+    // charge the same bytes.
     claimed.push_back(&access);
-    const double normalizedWarps = llvm::divideCeil(shape->second, int64_t(32));
     if (access.store) {
+      resources.store += total;
       layout.storeBytes += access.count * shape->first;
       layout.storeOperations += access.count;
-      layout.storeWarpInstructions += access.count * normalizedWarps;
-      layout.storeShapes[*shape] += access.count;
+      layout.storeWarpInstructions += warpInstructions;
+      resources.stridedShortStoreCompletion += total;
     } else {
+      resources.load += total;
       layout.loadBytes += access.count * shape->first;
       layout.loadOperations += access.count;
-      layout.loadWarpInstructions += access.count * normalizedWarps;
-      layout.loadShapes[*shape] += access.count;
+      layout.loadWarpInstructions += warpInstructions;
+      resources.stridedShortLoadCompletion += total;
     }
   }
-  if (claimedContig.empty())
-    return;
-
-  resources.contiguousMemoryClaimed = true;
-  resources.contiguousMemoryClaimedOps =
-      static_cast<int64_t>(claimedContig.size());
-  const int64_t logicalPrograms =
-      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
-  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                    ? hardwareProfile->physicalCoreCountHint
-                                    : 56;
-  const bool isLoop = stage.features.hasLoop && stage.iterationCount > 1;
-  const int64_t wsBytes = static_cast<int64_t>(std::min(
-      1e15,
-      (work.loadBytes + work.storeBytes) *
-          static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
-          static_cast<double>(logicalPrograms)));
-  const bool isCold = ContiguousMemoryCostModel::inferIsCold(wsBytes);
-  auto eval = ContiguousMemoryCostModel::evaluateStageOps(
-      *hardwareProfile->contiguousMemoryParameters, mode, claimedContig,
-      logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
-      superblockFactor, std::max<int64_t>(1, stage.iterationCount), isLoop,
-      stage.features.hasReduction, isCold, /*productionAutoBlockify=*/true);
-  resources.contiguousMemoryTotal = eval.waveWindowCycles;
-  if (outContiguousOps)
-    *outContiguousOps = std::move(claimedContig);
 }
 
-struct IndirectContiguousCoverage {
-  double loadBytes = 0.0;
-  double loadOperations = 0.0;
-  double loadWarpInstructions = 0.0;
-  double inactiveRowLoadWarpCredit = 0.0;
-  double storeBytes = 0.0;
-  double storeOperations = 0.0;
-  double storeWarpInstructions = 0.0;
-};
-
-static IndirectContiguousCoverage mapIndirectStageContiguousAccesses(
+/// Closed-form completion for unmasked StridedWide direct accesses
+/// (rank-2, one unit-stride axis, run 32..2048 B, inner orientation).
+/// Calibration: profiles/microbench/data_provider/strided_ldst/swide_phys/.
+/// Claims run BEFORE the layout-memory curves: a profile that carries an
+/// unmasked strided_wide fingerprint must not price bytes this pass already
+/// owns.  A slot outside the swept domain keeps the fallback mechanisms, so
+/// every admission bound below mirrors the swept grid, never a guess.
+static void mapStridedWideMemoryCompletion(
     const LogicalStage &stage, const StageWorkload &work,
-    const StageModeProfile &profile, StageMode mode, int64_t superblockFactor,
-    const HardwareProfile *hardwareProfile, StageResourceCycles &resources) {
-  IndirectContiguousCoverage cov;
-  if (!hardwareProfile || !hardwareProfile->contiguousMemoryParameters ||
-      stage.features.hasDot || stage.features.hasAtomicMemory ||
-      stage.features.hasPrefixScan || stage.features.synchronizationCount != 0)
-    return cov;
-
-  std::vector<ContiguousOpDesc> contigLoads;
-  std::vector<ContiguousOpDesc> contigStores;
+    const StageModeProfile &profile, StageResourceCycles &resources, bool simd,
+    int64_t superblockFactor, LayoutCoverage &layout,
+    std::vector<const StageMemoryAccess *> &claimed) {
+  if (profile.swideCompletionFits.empty())
+    return;
+  if (stage.features.synchronizationCount != 0)
+    return;
+  // A factor-F SuperBlock groups F independent logical programs; each one
+  // still runs with the base warp count.  The calibrated W is the per-program
+  // warp count (the probe's factor=1 axis), not the block total, so divide
+  // factor out before slot selection.  The fitted factorScale then captures
+  // the measured overlap, while applySuperBlock multiplies the body by F once.
+  const int64_t programWarps =
+      simd ? profile.activeWarpCount
+           : std::max<int64_t>(1, profile.activeWarpCount /
+                                      std::max<int64_t>(1, superblockFactor));
   for (const StageMemoryAccess &access : work.memoryAccesses) {
-    if (!ContiguousMemoryCostModel::isAccessEligible(access, profile))
+    if (access.count <= 0.0)
       continue;
+    if (access.layoutClass() != StageMemoryAccess::LayoutClass::StridedWide)
+      continue;
+    // The fit prices ONE execution of one access.  A replicated access
+    // (count > 1, e.g. unittest's permute_reshape executing the same 64x8
+    // stream twice per iteration) is aggregated by the hardware and costs less
+    // than count x the standalone price (measured 2x148 vs the aggregate
+    // bandwidth fallback; the fallback matched the kernel), so its bytes stay
+    // with the bandwidth fallback.
+    if (std::abs(access.count - 1.0) > 1.0e-9)
+      continue;
+    // Masked admission is decided by selectSwideFormula (SIMD, all-true only).
+    if (access.addressDependsOnLoadedIndex ||
+        access.addressHasNonAffineTensorComputation ||
+        access.addressHasTensorControlFlowSelection)
+      continue;
+    if (access.effectiveRank() != 2 || !access.hasStaticLayout() ||
+        access.elementBits % 8 != 0)
+      continue;
+    // Static storage: binding an ArrayRef to a braced temporary is -Wdangling
+    // and the tree builds with -Werror.
+    static constexpr int64_t swideWindowSizes[] = {32,  64,   128,  256,
+                                                   512, 1024, 2048, 4096};
+    const llvm::ArrayRef<int64_t> windows = swideWindowSizes;
+    const auto stats = describeStridedShortAddresses(access, windows);
+    const auto formula = selectSwideFormula(access, stats, simd, programWarps);
+    if (!formula)
+      continue;
+    auto found =
+        profile.swideCompletionFits.find(stringifySwideFormula(*formula).str());
+    // Missing coefficients are missing data, not a reason to price the access
+    // with a different formula: skip it and let the fallback own the bytes.
+    if (found == profile.swideCompletionFits.end())
+      continue;
+    auto cycles =
+        evaluateSwideFormula(*formula, found->second, stats, programWarps);
+    if (!cycles || *cycles <= 0.0)
+      continue;
+    // The per-program F1 cost is scaled by the measured factor overlap; the
+    // route then applies its own factor multiplication exactly once.
+    const double scaledCycles =
+        *cycles * found->second.factorScale(superblockFactor);
+    // The calibration reports SYS_CNT nanoseconds and every Stage resource
+    // pool here is system cycles at 1 GHz, so one calibrated nanosecond is
+    // exactly one system cycle.
+    const double total = scaledCycles * access.count;
     const auto shape = accessShape(access);
     if (!shape)
       continue;
-    const double normalizedWarps = llvm::divideCeil(shape->second, int64_t(32));
-    if (access.store) {
-      contigStores.push_back(ContiguousMemoryCostModel::describeOp(access));
-      cov.storeBytes += access.count * shape->first;
-      cov.storeOperations += access.count;
-      cov.storeWarpInstructions += access.count * normalizedWarps;
-    } else {
-      contigLoads.push_back(ContiguousMemoryCostModel::describeOp(access));
-      cov.loadBytes += access.count * shape->first;
-      cov.loadOperations += access.count;
-      cov.loadWarpInstructions += access.count * normalizedWarps;
-      if (access.masked && access.effectiveRank() == 2 &&
-          access.activeElementRatio < 1.0 - 1.0e-9 && !access.shape.empty() &&
-          access.shape.back() >= 32 && access.shape.back() % 32 == 0) {
-        cov.inactiveRowLoadWarpCredit +=
-            access.count * normalizedWarps *
-            std::clamp(1.0 - access.activeElementRatio, 0.0, 1.0);
-      }
-    }
-  }
-  if (contigLoads.empty() && contigStores.empty())
-    return cov;
-
-  const int64_t logicalPrograms =
-      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
-  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                    ? hardwareProfile->physicalCoreCountHint
-                                    : 56;
-  const int64_t iters = std::max<int64_t>(1, stage.iterationCount);
-  const bool isLoop = stage.features.hasLoop && iters > 1;
-  const int64_t wsBytes = static_cast<int64_t>(std::min(
-      1e15, (work.loadBytes + work.storeBytes) * static_cast<double>(iters) *
-                static_cast<double>(logicalPrograms)));
-  const bool isCold = ContiguousMemoryCostModel::inferIsCold(wsBytes);
-  const double simtDivisor =
-      (mode == StageMode::SIMT)
-          ? static_cast<double>(std::max<int64_t>(1, superblockFactor))
-          : 1.0;
-  const double iterDivisor = isLoop ? static_cast<double>(iters) : 1.0;
-  const double perProgramIterDivisor = simtDivisor * iterDivisor;
-
-  if (!contigLoads.empty()) {
-    auto eval = ContiguousMemoryCostModel::evaluateStageOps(
-        *hardwareProfile->contiguousMemoryParameters, mode, contigLoads,
-        logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
-        superblockFactor, iters, isLoop, stage.features.hasReduction, isCold,
-        /*productionAutoBlockify=*/true);
-    resources.load += eval.waveWindowCycles / perProgramIterDivisor;
-  }
-  if (!contigStores.empty()) {
-    auto eval = ContiguousMemoryCostModel::evaluateStageOps(
-        *hardwareProfile->contiguousMemoryParameters, mode, contigStores,
-        logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
-        superblockFactor, iters, isLoop, stage.features.hasReduction, isCold,
-        /*productionAutoBlockify=*/true);
-    resources.store += eval.waveWindowCycles / perProgramIterDivisor;
-  }
-  return cov;
-}
-
-static void mapStridedMemoryCompletion(
-    const LogicalStage &stage, const StageWorkload &work, StageMode mode,
-    int64_t superblockFactor, const HardwareProfile *hardwareProfile,
-    bool allowStridedModel, StageResourceCycles &resources,
-    LayoutCoverage &layout, std::vector<const StageMemoryAccess *> &claimed,
-    std::vector<StridedOpDesc> *outStridedOps, bool *outHasLoopAccum) {
-  if (!allowStridedModel || !hardwareProfile ||
-      !hardwareProfile->stridedMemoryParameters)
-    return;
-
-  const bool fullStageEligible =
-      StridedMemoryCostModel::isStageEligible(stage, resources);
-
-  // Path B: Composite Stages (e.g. RowwiseReduction, PrefixScan,
-  // LoopCarriedRecurrence) that contain static-layout affine strided accesses
-  // alongside specialized compute/reduction/scan work. Price ONLY the strided
-  // accesses with our unified StridedMemoryCostModel into resources.load/store
-  // without claiming the whole Stage or altering reduction/scan scheduling.
-  if (!fullStageEligible) {
-    if (stage.features.hasDot || stage.features.hasIndirectMemory ||
-        stage.features.hasAtomicMemory ||
-        stage.features.synchronizationCount != 0 ||
-        stage.costModelKind == StageCostModelKind::ScalarStore)
-      return;
-    std::vector<StridedOpDesc> stridedLoads, stridedStores;
-    double stridedLoadFootprint = 0.0, stridedStoreFootprint = 0.0;
-    for (const StageMemoryAccess &access : work.memoryAccesses) {
-      if (llvm::is_contained(claimed, &access))
-        continue;
-      if (!access.hasStaticLayout() ||
-          !StridedMemoryCostModel::isAccessEligible(access))
-        continue;
-      const auto lc = access.layoutClass();
-      if (lc != StageMemoryAccess::LayoutClass::StridedShort)
-        continue;
-      const auto shape = accessShape(access);
-      if (!shape)
-        continue;
-      StridedOpDesc desc = StridedMemoryCostModel::describeOp(access);
-      const double fp = StridedMemoryCostModel::estimateOpFootprintBytes(desc);
-      if (access.store) {
-        stridedStoreFootprint += fp;
-        stridedStores.push_back(std::move(desc));
-      } else {
-        stridedLoadFootprint += fp;
-        stridedLoads.push_back(std::move(desc));
-      }
-      claimed.push_back(&access);
-      const double normalizedWarps =
-          llvm::divideCeil(shape->second, int64_t(32));
-      if (access.store) {
-        layout.storeBytes += access.count * shape->first;
-        layout.storeOperations += access.count;
-        layout.storeWarpInstructions += access.count * normalizedWarps;
-        layout.storeShapes[*shape] += access.count;
-      } else {
-        layout.loadBytes += access.count * shape->first;
-        layout.loadOperations += access.count;
-        layout.loadWarpInstructions += access.count * normalizedWarps;
-        layout.loadShapes[*shape] += access.count;
-      }
-    }
-    if (stridedLoads.empty() && stridedStores.empty())
-      return;
-    const int64_t logicalPrograms =
-        std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
-    const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                      ? hardwareProfile->physicalCoreCountHint
-                                      : 56;
-    const int64_t kIters = std::max<int64_t>(1, stage.iterationCount);
-    const bool isLoop = stage.features.hasLoop && kIters > 1;
-    const auto &sys = hardwareProfile->stridedMemoryParameters->system;
-    const double rawFillUs = (mode == StageMode::SIMD)
-                                 ? sys.firstIterFillSimdUs
-                                 : sys.firstIterFillSimtUs;
-    auto evalGroupPerIterCycles = [&](llvm::ArrayRef<StridedOpDesc> groupOps,
-                                      double groupFootprint) -> double {
-      const int64_t wsBytes = static_cast<int64_t>(
-          std::min(1e15, groupFootprint * static_cast<double>(kIters) *
-                             static_cast<double>(logicalPrograms)));
-      const bool groupCold = StridedMemoryCostModel::inferIsCold(
-          *hardwareProfile->stridedMemoryParameters, wsBytes);
-      const double fillCycles =
-          ((kIters == 1 || mode == StageMode::SIMT)
-               ? (groupCold ? rawFillUs : (rawFillUs * 0.60))
-               : 0.0) *
-          1000.0;
-      auto eval = StridedMemoryCostModel::evaluateStageOps(
-          *hardwareProfile->stridedMemoryParameters, mode, groupOps,
-          logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
-          /*superblockFactor=*/1, kIters, isLoop, groupCold,
-          /*hasLoopAccum=*/true);
-      return std::max(0.0, eval.waveWindowCycles - fillCycles) /
-             static_cast<double>(kIters);
-    };
-    if (!stridedLoads.empty())
-      resources.load +=
-          evalGroupPerIterCycles(stridedLoads, stridedLoadFootprint);
-    if (!stridedStores.empty())
-      resources.store +=
-          evalGroupPerIterCycles(stridedStores, stridedStoreFootprint);
-    return;
-  }
-
-  std::vector<StridedOpDesc> claimedStrided;
-  bool anyLoad = false, anyDepStore = false;
-  for (const StageMemoryAccess &access : work.memoryAccesses) {
-    if (llvm::is_contained(claimed, &access))
-      continue;
-    if (!StridedMemoryCostModel::isAccessEligible(access))
-      continue;
-    const auto elements = accessElements(access);
-    if (!elements || access.elementBits % 8 != 0)
-      continue;
-    const int64_t elemBytes = access.elementBits / 8;
-    const std::pair<int64_t, int64_t> shapeVal(*elements * elemBytes,
-                                               *elements);
-    const auto *shape = &shapeVal;
-    StridedOpDesc desc = StridedMemoryCostModel::describeOp(access);
-    if (desc.isStore)
-      anyDepStore |= desc.depOnLoad;
-    else
-      anyLoad = true;
-    claimedStrided.push_back(std::move(desc));
     claimed.push_back(&access);
-    const double normalizedWarps = llvm::divideCeil(shape->second, int64_t(32));
+    const double warpInstructions =
+        access.count * llvm::divideCeil(shape->second, int64_t(32));
     if (access.store) {
+      resources.store += total;
+      resources.swideStoreCompletion += total;
       layout.storeBytes += access.count * shape->first;
       layout.storeOperations += access.count;
-      layout.storeWarpInstructions += access.count * normalizedWarps;
-      layout.storeShapes[*shape] += access.count;
+      layout.storeWarpInstructions += warpInstructions;
     } else {
+      resources.load += total;
+      resources.swideLoadCompletion += total;
       layout.loadBytes += access.count * shape->first;
       layout.loadOperations += access.count;
-      layout.loadWarpInstructions += access.count * normalizedWarps;
-      layout.loadShapes[*shape] += access.count;
+      layout.loadWarpInstructions += warpInstructions;
     }
   }
-  if (claimedStrided.empty())
-    return;
-
-  // Streaming copy (load -> dep_store with no reduction) holds 1x live tile
-  // registers instead of 2x (acc + loaded tile).
-  const bool hasLoopAccum =
-      !(anyLoad && anyDepStore && !stage.features.hasReduction);
-  resources.stridedMemoryClaimed = true;
-  resources.stridedMemoryClaimedOps =
-      static_cast<int64_t>(claimedStrided.size());
-  if (!stage.features.hasReduction) {
-    // Unified strided model already prices SIMD masked/irregular 2D DMA and
-    // scalar fallbacks directly; clear pre-computed irregular-tile penalties.
-    resources.irregularPhysicalMaterialization = 0.0;
-    resources.irregularFullPhysicalMaterialization = 0.0;
-    resources.irregularTailMaterialization = 0.0;
-    resources.irregularMaskedTileFloor = 0.0;
-  }
-  const int64_t logicalPrograms =
-      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
-  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                    ? hardwareProfile->physicalCoreCountHint
-                                    : 56;
-  const bool isLoop = stage.features.hasLoop && stage.iterationCount > 1;
-  double footprintPerIter = work.loadBytes + work.storeBytes;
-  double stridedFootprint = 0.0;
-  for (const auto &op : claimedStrided)
-    stridedFootprint += StridedMemoryCostModel::estimateOpFootprintBytes(op);
-  footprintPerIter = std::max(footprintPerIter, stridedFootprint);
-  const int64_t wsBytes = static_cast<int64_t>(std::min(
-      1e15,
-      footprintPerIter *
-          static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
-          static_cast<double>(logicalPrograms)));
-  const bool isCold = StridedMemoryCostModel::inferIsCold(
-      *hardwareProfile->stridedMemoryParameters, wsBytes);
-  auto eval = StridedMemoryCostModel::evaluateStageOps(
-      *hardwareProfile->stridedMemoryParameters, mode, claimedStrided,
-      logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
-      superblockFactor, std::max<int64_t>(1, stage.iterationCount), isLoop,
-      isCold, hasLoopAccum);
-  resources.stridedMemoryTotal = eval.waveWindowCycles;
-  if (outStridedOps)
-    *outStridedOps = std::move(claimedStrided);
-  if (outHasLoopAccum)
-    *outHasLoopAccum = hasLoopAccum;
 }
 /// The single string form of a slot: the profile JSON key.
 
 } // namespace
 
 namespace {
+
+static void mapMaskedStridedCopyCompletion(
+    const LogicalStage &stage, const StageWorkload &work,
+    const StageModeProfile &profile, StageResourceCycles &resources,
+    llvm::ArrayRef<const StageMemoryAccess *> claimed) {
+  if (stage.costModelKind != StageCostModelKind::IndependentPipelinedLoop ||
+      stage.features.synchronizationCount != 0 ||
+      stage.features.conditionalBranchCount != 0 ||
+      work.loadOperations != 1.0 || work.storeOperations != 1.0)
+    return;
+
+  const StageMemoryAccess *load = nullptr;
+  const StageMemoryAccess *store = nullptr;
+  for (const StageMemoryAccess &access : work.memoryAccesses) {
+    if (access.count <= 0.0)
+      continue;
+    if (std::abs(access.count - 1.0) > 1.0e-9)
+      return;
+    const StageMemoryAccess **slot = access.store ? &store : &load;
+    if (*slot)
+      return;
+    *slot = &access;
+  }
+  if (!load || !store || !load->masked || !store->masked ||
+      load->elementBits != 32 || store->elementBits != 32 ||
+      load->effectiveRank() != 1 || store->effectiveRank() != 1 ||
+      !load->hasStaticLayout() || !store->hasStaticLayout() ||
+      load->addressDependsOnLoadedIndex || store->addressDependsOnLoadedIndex ||
+      load->addressHasNonAffineTensorComputation ||
+      store->addressHasNonAffineTensorComputation ||
+      load->addressHasTensorControlFlowSelection ||
+      store->addressHasTensorControlFlowSelection ||
+      store->maskedStoreHasMatchingLoadDependency)
+    return;
+
+  const auto loadShape = accessShape(*load);
+  const auto storeShape = accessShape(*store);
+  if (!loadShape || !storeShape || loadShape->second != storeShape->second)
+    return;
+
+  const auto contiguous = StageMemoryAccess::LayoutClass::ContiguousWide;
+  const auto strided = StageMemoryAccess::LayoutClass::StridedShort;
+  const StageMemoryAccess *stridedAccess = nullptr;
+  const std::map<int64_t, MaskedStridedCopyCompletionCost> *curves = nullptr;
+  double *resource = nullptr;
+  if (load->layoutClass() == strided && store->layoutClass() == contiguous) {
+    stridedAccess = load;
+    curves = &profile.maskedStridedLoadCopyCompletionByStrideBytes;
+    resource = &resources.load;
+  } else if (load->layoutClass() == contiguous &&
+             store->layoutClass() == strided) {
+    stridedAccess = store;
+    curves = &profile.maskedStridedStoreCopyCompletionByStrideBytes;
+    resource = &resources.store;
+  } else {
+    return;
+  }
+
+  const auto curve = curves->find(stridedAccess->rowStrideBytes());
+  if (curve == curves->end())
+    return;
+  // A strided access already priced by the closed-form strided-direct
+  // mechanism yields this floor: otherwise both charge the same bytes, and the
+  // measured absolute cost says the closed form is the more accurate of the
+  // two.  Accesses it did not claim keep the floor exactly as before.
+  if (llvm::is_contained(claimed, stridedAccess))
+    return;
+  const auto floor =
+      curve->second.evaluate(stridedAccess->rowCount(), stage.iterationCount);
+  if (floor)
+    *resource = std::max(*resource, *floor);
+}
 
 static void mapSimdIrregularTileCompletion(const StageWorkload &work,
                                            const StageModeProfile &profile,
@@ -825,23 +857,11 @@ static bool fullyDescribed(double described, double total) {
   return std::abs(described - total) <= 1e-9 * std::max(1.0, total);
 }
 
-static bool transposeWorkloadsDescribeOperation(const StageWorkload &work,
-                                                double totalElements) {
-  if (work.transposeWorkloads.empty())
-    return false;
-  double described = 0.0;
-  for (const TransposeWorkload &transpose : work.transposeWorkloads)
-    described +=
-        static_cast<double>(transpose.logicalElements) * transpose.count;
-  return fullyDescribed(described, totalElements);
-}
-
 /// Count issue instructions without collapsing distinct short operations into
 /// one vector/warp.
 static double countIssueInstructions(const StageWorkload &work,
                                      int64_t issueWidth, bool simd,
-                                     int64_t vectorWidthBits,
-                                     bool skipTranspose = false) {
+                                     int64_t vectorWidthBits) {
   if (issueWidth <= 0)
     return 0.0;
   const double width = static_cast<double>(issueWidth);
@@ -851,8 +871,6 @@ static double countIssueInstructions(const StageWorkload &work,
       summarizeSegmentedSimdInstructions(work, vectorWidthBits);
   for (const auto &entry : work.operationCounts) {
     if (simd && entry.first() == "simd.folded_flat_address")
-      continue;
-    if (skipTranspose && entry.first() == "layout.transpose")
       continue;
     double totalElements = 0.0;
     for (const auto &[elements, count] : entry.second)
@@ -1316,23 +1334,20 @@ static std::optional<StageResourceCycles>
 mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
             StageMode mode, int64_t superblockFactor, bool wholeSimt,
             std::optional<double> calibratedReduction = std::nullopt,
-            StageMemoryCost fitted = {},
-            const HardwareProfile *hardwareProfile = nullptr,
-            std::vector<ContiguousOpDesc> *outContiguousOps = nullptr,
-            bool allowContiguousModel = true,
-            std::vector<StridedOpDesc> *outStridedOps = nullptr,
-            bool *outStridedHasLoopAccum = nullptr,
-            bool allowStridedModel = true) {
+            StageMemoryCost fitted = {}) {
   StageResourceCycles resources;
-  resources.fittedReductionLatency = calibratedReduction.value_or(0.0);
   // Accesses priced by the closed-form strided-direct mechanism.  The masked
   // strided copy floor yields on them and stays in force for everything else.
   std::vector<const StageMemoryAccess *> stridedAlreadyClaimed;
   StageWorkload work = stage.workload;
   const bool simd = mode == StageMode::SIMD;
+  const bool independentScan =
+      stage.costModelKind == StageCostModelKind::PrefixScan &&
+      !stage.features.isGridStrideLoopShell &&
+      !stage.features.insideGridStrideLoopBody;
   std::map<StageWorkload::PrefixScanKey, PrefixScanEstimate> fittedScans;
   for (const auto &[key, count] : stage.workload.prefixScanCounts) {
-    if (auto scan = estimateFittedScan(key, profile, simd)) {
+    if (auto scan = estimateFittedScan(key, profile, simd, independentScan)) {
       fittedScans.emplace(key, std::move(*scan));
     } else if (auto region =
                    stage.workload.prefixScanCombineWorkloads.find(key);
@@ -1355,17 +1370,13 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
                      });
     mapSimdIrregularTileCompletion(completionWork, profile, resources);
   }
-  if (work.scalarLoadCount > 0.0) {
-    resources.uniformScalarLoad =
+  if (work.scalarLoadCount > 0.0)
+    resources.load +=
         simd ? mainScalarLoadCycles(work.scalarLoadCount, profile)
              : simtUniformLoadCycles(work.scalarLoadCount, profile);
-    resources.load += resources.uniformScalarLoad;
-  }
-  if (work.scalarStoreCount > 0.0) {
-    resources.uniformScalarStore =
+  if (work.scalarStoreCount > 0.0)
+    resources.store +=
         simd ? mte3ScalarStoreCycles(profile) : simtUniformStoreCycles(profile);
-    resources.store += resources.uniformScalarStore;
-  }
   for (const AtomicWorkload &atomic : work.atomicWorkloads) {
     const llvm::StringRef addressClass =
         atomic.addressDependsOnLoadedIndex
@@ -1408,55 +1419,16 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
   }
   const SegmentedSimdInstructionSummary segmented =
       summarizeSegmentedSimdInstructions(work, profile.vectorWidthBits);
-  bool transposePricedViaWorkload = false;
-  double transposeIssueInstructions = 0.0;
   for (const auto &[name, counts] : work.operationCounts) {
-    double totalElements = 0.0;
-    for (const auto &[elements, count] : counts)
-      totalElements += static_cast<double>(elements) * count;
-    if (name == "layout.transpose" &&
-        transposeWorkloadsDescribeOperation(work, totalElements)) {
-      transposePricedViaWorkload = true;
-      const StageMode mode = simd ? StageMode::SIMD : StageMode::SIMT;
-      const bool verifiedCubeDotRhsAbsorption =
-          hardwareProfile &&
-          hardwareProfile->simdCubeDotRhsTransposeAbsorptionVerified;
-      const double issueWidth = static_cast<double>(profile.issueWidth);
-      bool anyTriggersGridStrideStartup = false;
-      for (const TransposeWorkload &transpose : work.transposeWorkloads) {
-        const TransposeCostResult priced = evaluateTransposeWorkload(
-            transpose, profile, mode, verifiedCubeDotRhsAbsorption);
-        anyTriggersGridStrideStartup |= priced.triggersGridStrideStartup;
-        resources.operationCompletion += priced.operationCompletionCycles;
-        resources.compute += priced.tTransposeSystemCycles;
-        resources.transpose += priced.tTransposeSystemCycles;
-        if (profile.issueWidth > 0 && priced.issueWorkElements > 0.0)
-          transposeIssueInstructions +=
-              transpose.count *
-              std::ceil(priced.issueWorkElements / issueWidth);
-        if (priced.pricingMode == TransposePricingMode::CubeDotRhsAbsorbed) {
-          resources.hasAbsorbedCubeDotTranspose = true;
-        } else {
-          resources.hasLegacyTransposeFallback = true;
-          if (!priced.hasPricingRate)
-            resources.hasUnprofiledTranspose = true;
-        }
-      }
-      if (anyTriggersGridStrideStartup) {
-        if (const StageOperationRate *rate = findOperationRate(profile, name);
-            rate && rate->gridStrideKernelStartupCycles > 0.0) {
-          resources.gridStrideStartup = std::max(
-              resources.gridStrideStartup, rate->gridStrideKernelStartupCycles);
-        }
-      }
-      continue;
-    }
     const StageOperationRate *rate = findOperationRate(profile, name);
     if (!rate || rate->throughput <= 0.0)
       continue;
     if (rate->gridStrideKernelStartupCycles > 0.0)
       resources.gridStrideStartup = std::max(
           resources.gridStrideStartup, rate->gridStrideKernelStartupCycles);
+    double totalElements = 0.0;
+    for (const auto &[elements, count] : counts)
+      totalElements += static_cast<double>(elements) * count;
     if (simd && rate->startupCycles == 0.0 && rate->freeWorkUnits == 0.0 &&
         fullyDescribed(segmented.logicalElements.lookup(name), totalElements)) {
       resources.compute +=
@@ -1484,11 +1456,9 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     const std::string &combineClass = std::get<5>(shape);
     if (extent <= 1 || independentSequences <= 0 || count <= 0.0)
       continue;
-    const auto fitted = fittedScans.find(shape);
     auto addRate = profile.operationRates.find("f32.add");
-    if (fitted == fittedScans.end() &&
-        (addRate == profile.operationRates.end() ||
-         addRate->second.throughput <= 0.0))
+    if (addRate == profile.operationRates.end() ||
+        addRate->second.throughput <= 0.0)
       continue;
     if (stage.features.isGridStrideLoopShell ||
         stage.features.insideGridStrideLoopBody) {
@@ -1511,22 +1481,19 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
               : (reverse ? profile.gridStrideReverseScanStartupCyclesByExtent
                          : profile.gridStrideForwardScanStartupCyclesByExtent);
       if (!bodyCurve.empty()) {
-        // A fitted scan replaces its body curve and retains loop startup.
-        if (fitted == fittedScans.end()) {
-          resources.gridStridePrefixScanBody +=
-              count * independentSequences *
-              interpolateOperationCost(bodyCurve, extent);
-          if (factorBody != factorBodyCurves.end())
-            resources.gridStrideFactorSpecificResourceBody = true;
-        }
+        resources.gridStridePrefixScanBody +=
+            count * independentSequences *
+            interpolateOperationCost(bodyCurve, extent);
+        if (factorBody != factorBodyCurves.end())
+          resources.gridStrideFactorSpecificResourceBody = true;
         if (!startupCurve.empty())
           resources.gridStrideStartup =
               std::max(resources.gridStrideStartup,
                        interpolateEnvelopeCost(startupCurve, extent));
       }
     }
-    if (fitted != fittedScans.end()) {
-      if (stage.costModelKind == StageCostModelKind::PrefixScan)
+    if (auto fitted = fittedScans.find(shape); fitted != fittedScans.end()) {
+      if (independentScan)
         resources.scanCompletionCycles += count * fitted->second.cycles;
       else
         resources.prefixScanCriticalPath += count * fitted->second.cycles;
@@ -1572,8 +1539,6 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
                         static_cast<double>(extent - 1) *
                             helper->second.dependencyStepCycles;
           resources.prefixScanCriticalPath += count * completion;
-          if (useNonUnitStrideCompletion)
-            resources.nonUnitStrideScanCompletionCount += count;
           continue;
         }
       }
@@ -1619,12 +1584,6 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     resources.prefixScanCriticalPath +=
         count * depth * profile.prefixScanStepLatencyCycles;
   }
-  const bool priceInactiveRows =
-      wholeSimt &&
-      stage.costModelKind == StageCostModelKind::RowwiseReduction &&
-      stage.features.insideAutoBlockifyV1Loop && !stage.features.hasDot;
-  const double inactiveRowLoadWarpCredit =
-      priceInactiveRows ? work.inactiveRowLoadWarpServiceCredit : 0.0;
   // Unclassified scalar operations have no execution-throughput evidence.
   // Mixed-axis classification does not replace #2528's resource pricing.
   if (stage.features.hasIndirectMemory || fitted.load || fitted.store ||
@@ -1674,17 +1633,15 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     const auto factorGridStrideStartup =
         profile.gridStrideIndirectLoadStartupCyclesByFactorAndWarpInstructions
             .find(superblockFactor);
-    const bool useFactorGridStrideLoad =
-        dynamicGridStride &&
-        factorGridStrideLoad !=
-            profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
-                .end();
-    const bool usePerProgramGridStrideLoad =
-        dynamicGridStride && !useFactorGridStrideLoad &&
-        !profile.gridStrideIndirectLoadCyclesByWarpInstructions.empty();
     const std::map<int64_t, double> &baseLoadCurve =
-        useFactorGridStrideLoad ? factorGridStrideLoad->second
-        : usePerProgramGridStrideLoad
+        dynamicGridStride &&
+                factorGridStrideLoad !=
+                    profile
+                        .gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
+                        .end()
+            ? factorGridStrideLoad->second
+        : dynamicGridStride &&
+                !profile.gridStrideIndirectLoadCyclesByWarpInstructions.empty()
             ? profile.gridStrideIndirectLoadCyclesByWarpInstructions
         : factorLoad !=
                 profile.indirectLoadGroupCyclesByFactorAndWarpInstructions.end()
@@ -1707,12 +1664,6 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
                     .end()
             ? factorStartup->second
             : profile.indirectLoadStartupSystemCyclesByWarpInstructions;
-    std::map<std::tuple<int64_t, int64_t, int64_t>, double>
-        coveredRowSegmentedLoadCounts;
-    std::map<std::tuple<int64_t, int64_t, int64_t>, double>
-        coveredTransposedSegmentedLoadCounts;
-    std::vector<std::pair<std::tuple<int64_t, int64_t, int64_t>, double>>
-        uncoveredSimdTransposedLoads;
     for (const auto &[shape, count] : work.segmentedIndirectLoadCounts) {
       if (fitted.load)
         break;
@@ -1729,85 +1680,28 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
               ? &profile
                      .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements
               : nullptr;
-      const auto *transposedSurfaces =
-          bytes == elements * 2
-              ? &profile
-                     .segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements
-          : bytes == elements * 4
-              ? &profile
-                     .segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements
-              : nullptr;
-      const int64_t segments = llvm::divideCeil(elements, contiguousElements);
-      const auto transposedIt =
-          work.transposedSegmentedIndirectLoadCounts.find(shape);
-      const double transposedCount =
-          transposedIt == work.transposedSegmentedIndirectLoadCounts.end()
-              ? 0.0
-              : transposedIt->second;
-      const double rowCount = std::max(0.0, count - transposedCount);
-      double pricedRowCount = 0.0;
-      double pricedTransposedCount = 0.0;
-      if (segmentedSurfaces && rowCount > 0.0) {
-        const auto segmentedFactor = segmentedSurfaces->find(superblockFactor);
-        if (segmentedFactor != segmentedSurfaces->end()) {
-          auto body = interpolateBoundedRowExtentSurface(
-              segmentedFactor->second, segments, contiguousElements);
-          if (body) {
-            resources.indirectLoadGroup += rowCount * *body;
-            pricedRowCount = rowCount;
-            coveredRowSegmentedLoadCounts[shape] += rowCount;
-          }
-        }
-      }
-      if (simd && rowCount > pricedRowCount && superblockFactor == 1 &&
-          (bytes == elements * 2 || bytes == elements * 4) &&
-          contiguousElements >= 32) {
-        // Uncovered SIMD row-contiguous segmented indirect loads lower to
-        // per-segment ExtractedLoadOrStore DMA copies on Ascend950PR.
-        // Frozen OLS fit on 16 TRAIN points (independent 14-point DEV across
-        // fp16/bf16/fp32, S in [16,64], C in [64,256]: DEV MAPE = 4.90%).
-        constexpr double kSimdRowSegmentedLoadInterceptCycles = 105.839752;
-        constexpr double kSimdRowSegmentedLoadPerSegmentCycles = 16.920359;
-        const double uncoveredRow = rowCount - pricedRowCount;
-        const double bodyCycles = kSimdRowSegmentedLoadInterceptCycles +
-                                  kSimdRowSegmentedLoadPerSegmentCycles *
-                                      static_cast<double>(segments);
-        resources.indirectLoadGroup += uncoveredRow * bodyCycles;
-        pricedRowCount = rowCount;
-        coveredRowSegmentedLoadCounts[shape] += uncoveredRow;
-      }
-      if (transposedSurfaces && transposedCount > 0.0) {
-        const auto transposedFactor =
-            transposedSurfaces->find(superblockFactor);
-        if (transposedFactor != transposedSurfaces->end()) {
-          auto body = interpolateBoundedRowExtentSurface(
-              transposedFactor->second, segments, contiguousElements);
-          if (body) {
-            resources.indirectLoadGroup += transposedCount * *body;
-            pricedTransposedCount = transposedCount;
-            coveredTransposedSegmentedLoadCounts[shape] += transposedCount;
-          }
-        }
-      }
-      if (simd && transposedCount > pricedTransposedCount) {
-        // When the unit-stride axis is not innermost (e.g. strides=[1, ?]),
-        // SIMD cannot coalesce rows into contiguous DMA segments. If no
-        // measured transposed surface covers this shape, fall back to discrete
-        // indirect load pricing rather than row-major segment pricing.
-        uncoveredSimdTransposedLoads.emplace_back(
-            shape, transposedCount - pricedTransposedCount);
-      }
-      const double pricedCount = pricedRowCount + pricedTransposedCount;
-      if (pricedCount <= 0.0)
+      if (!segmentedSurfaces)
         continue;
-      curvedLoadBytes += pricedCount * bytes;
-      curvedLoadOperations += pricedCount;
+      const auto segmentedFactor = segmentedSurfaces->find(superblockFactor);
+      if (segmentedFactor == segmentedSurfaces->end())
+        continue;
+      const int64_t segments = llvm::divideCeil(elements, contiguousElements);
+      auto body = interpolateBoundedRowExtentSurface(
+          segmentedFactor->second, segments, contiguousElements);
+      if (!body)
+        continue;
+      resources.indirectLoadGroup += count * *body;
+      curvedLoadBytes += count * bytes;
+      curvedLoadOperations += count;
       curvedLoadWarpInstructions +=
-          pricedCount * llvm::divideCeil(elements, int64_t(32));
-      coveredSegmentedLoadCounts[shape] += pricedCount;
+          count * llvm::divideCeil(elements, int64_t(32));
+      coveredSegmentedLoadCounts[shape] += count;
     }
-    auto priceDiscreteIndirectLoad = [&](int64_t bytes, int64_t elements,
-                                         double count) -> bool {
+    for (const auto &[shape, count] : work.indirectLoadCounts) {
+      if (fitted.load)
+        break;
+      const int64_t bytes = shape.first;
+      const int64_t elements = shape.second;
       const int64_t warpInstructions = llvm::divideCeil(elements, int64_t(32));
       // SIMD lowers a non-uniform loaded-index tensor to discrete element
       // accesses.
@@ -1822,39 +1716,23 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
           bytes == elements * 2 ||
           (useElementLoadCurve && bytes == elements * 4);
       if (!supportedElementWidth || loadCurve.empty() || startupCurve.empty())
-        return false;
+        continue;
       const int64_t loadCurveWork =
           useElementLoadCurve ? elements : warpInstructions;
-      const double loadCycles =
+      resources.indirectLoadGroup +=
           count * interpolateOperationCost(loadCurve, loadCurveWork);
-      resources.indirectLoadGroup += loadCycles;
-      if (!simd && usePerProgramGridStrideLoad)
-        resources.gridStrideIndirectLoadPerProgram += loadCycles;
       loadStartup = std::max(
           loadStartup, interpolateEnvelopeCost(startupCurve, warpInstructions));
       curvedLoadBytes += count * bytes;
       curvedLoadOperations += count;
       curvedLoadWarpInstructions += count * warpInstructions;
-      return true;
-    };
-    for (const auto &[shape, count] : work.indirectLoadCounts) {
-      if (fitted.load)
-        break;
-      priceDiscreteIndirectLoad(shape.first, shape.second, count);
-    }
-    for (const auto &[shape, count] : uncoveredSimdTransposedLoads) {
-      if (fitted.load)
-        break;
-      if (priceDiscreteIndirectLoad(std::get<0>(shape), std::get<1>(shape),
-                                    count)) {
-        coveredSegmentedLoadCounts[shape] += count;
-        coveredTransposedSegmentedLoadCounts[shape] += count;
-      }
     }
     if (curvedLoadOperations > 0.0) {
       if (dynamicGridStride) {
         resources.gridStrideStartup = loadStartup;
-        if (useFactorGridStrideLoad)
+        if (factorGridStrideLoad !=
+            profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
+                .end())
           resources.gridStrideFactorSpecificResourceBody = true;
       } else
         resources.indirectLoadGroupStartup = loadStartup;
@@ -1881,43 +1759,25 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
                    count);
     }
 
-    const IndirectContiguousCoverage contigCov =
-        mapIndirectStageContiguousAccesses(stage, work, profile, mode,
-                                           superblockFactor, hardwareProfile,
-                                           resources);
-
     // Exact dtype/shape curves are stronger evidence, but they are not an
     // admission policy.
     constexpr double coverageTolerance = 1.0e-9;
-    // A measured curve owns complete transfers and must not receive a second
-    // discount. For generic service, complementary row masks bound the union
-    // by one tile; the two issued operations/startups are still paid below.
-    const bool genericLoadService = curvedLoadBytes == 0.0 && !fitted.load;
-    const double loadBytesCredit =
-        genericLoadService ? work.complementaryLoadBytesCredit : 0.0;
-    const double loadWarpCredit =
-        genericLoadService ? work.complementaryLoadWarpServiceCredit : 0.0;
     const double uncoveredLoadBytes =
-        std::max(0.0, work.loadBytes - curvedLoadBytes - contigCov.loadBytes -
-                          loadBytesCredit);
+        std::max(0.0, work.loadBytes - curvedLoadBytes);
     const double uncoveredLoadOperations =
-        std::max(0.0, work.loadOperations - curvedLoadOperations -
-                          contigCov.loadOperations);
+        std::max(0.0, work.loadOperations - curvedLoadOperations);
     const double uncoveredLoadWarpInstructions =
-        std::max(0.0, loads - curvedLoadWarpInstructions -
-                          contigCov.loadWarpInstructions - loadWarpCredit);
+        std::max(0.0, loads - curvedLoadWarpInstructions);
     const bool hasFallbackLoad =
         uncoveredLoadBytes > coverageTolerance ||
         uncoveredLoadOperations > coverageTolerance ||
         uncoveredLoadWarpInstructions > coverageTolerance;
-    const double uncoveredStoreBytes = std::max(
-        0.0, work.storeBytes - curvedStoreBytes - contigCov.storeBytes);
+    const double uncoveredStoreBytes =
+        std::max(0.0, work.storeBytes - curvedStoreBytes);
     const double uncoveredStoreOperations =
-        std::max(0.0, work.storeOperations - curvedStoreOperations -
-                          contigCov.storeOperations);
+        std::max(0.0, work.storeOperations - curvedStoreOperations);
     const double uncoveredStoreWarpInstructions =
-        std::max(0.0, stores - curvedStoreWarpInstructions -
-                          contigCov.storeWarpInstructions);
+        std::max(0.0, stores - curvedStoreWarpInstructions);
     const bool hasFallbackStore =
         uncoveredStoreWarpInstructions > coverageTolerance ||
         uncoveredStoreBytes > coverageTolerance ||
@@ -1934,46 +1794,20 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         const int64_t elements = std::get<1>(shape);
         const int64_t contiguousElements = std::get<2>(shape);
         const int64_t segments = llvm::divideCeil(elements, contiguousElements);
-        const auto transposedIt =
-            work.transposedSegmentedIndirectLoadCounts.find(shape);
-        const double transposedCount =
-            transposedIt == work.transposedSegmentedIndirectLoadCounts.end()
-                ? 0.0
-                : transposedIt->second;
-        const double rowCount = std::max(0.0, count - transposedCount);
-        const auto coveredRowIt = coveredRowSegmentedLoadCounts.find(shape);
-        const double coveredRow =
-            coveredRowIt == coveredRowSegmentedLoadCounts.end()
-                ? 0.0
-                : coveredRowIt->second;
-        const auto coveredTransposedIt =
-            coveredTransposedSegmentedLoadCounts.find(shape);
-        const double coveredTransposed =
-            coveredTransposedIt == coveredTransposedSegmentedLoadCounts.end()
-                ? 0.0
-                : coveredTransposedIt->second;
-        const double uncoveredRow = std::max(0.0, rowCount - coveredRow);
-        const double uncoveredTransposed =
-            std::max(0.0, transposedCount - coveredTransposed);
-        resources.load += uncoveredRow * std::max<int64_t>(0, segments - 1) *
-                          profile.loadOperationSetupCycles;
-        resources.load += uncoveredTransposed *
-                          std::max<int64_t>(0, elements - 1) *
+        const auto coveredIt = coveredSegmentedLoadCounts.find(shape);
+        const double covered = coveredIt == coveredSegmentedLoadCounts.end()
+                                   ? 0.0
+                                   : coveredIt->second;
+        const double uncoveredCount = std::max(0.0, count - covered);
+        resources.load += uncoveredCount * std::max<int64_t>(0, segments - 1) *
                           profile.loadOperationSetupCycles;
       }
       resources.store +=
           uncoveredStoreOperations * profile.storeOperationSetupCycles +
           uncoveredStoreBytes / profile.storeBytesPerCycle;
     } else {
-      const double rowCredit =
-          genericLoadService
-              ? std::max(0.0, inactiveRowLoadWarpCredit -
-                                  contigCov.inactiveRowLoadWarpCredit)
-              : 0.0;
-      resources.genericGmLoadWarpInstructions =
-          std::max(0.0, uncoveredLoadWarpInstructions - rowCredit);
-      resources.load += resources.genericGmLoadWarpInstructions /
-                        profile.loadWarpInstructionsPerCycle;
+      resources.load +=
+          uncoveredLoadWarpInstructions / profile.loadWarpInstructionsPerCycle;
       resources.store += uncoveredStoreWarpInstructions /
                          profile.storeWarpInstructionsPerCycle;
     }
@@ -1982,21 +1816,24 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     const bool pipelinedSimd = simd && permitsSimdOverlap(stage) &&
                                stage.features.synchronizationCount == 0 &&
                                stage.features.conditionalBranchCount == 0;
-    // Unified 6-layer strided memory model runs first when its profile is
-    // loaded; pure contiguous Stages are claimed by ContiguousMemoryCostModel.
-    mapStridedMemoryCompletion(stage, work, mode, superblockFactor,
-                               hardwareProfile, allowStridedModel, resources,
-                               layout, stridedAlreadyClaimed, outStridedOps,
-                               outStridedHasLoopAccum);
-    if (!resources.stridedMemoryClaimed) {
-      mapContiguousMemoryCompletion(stage, work, profile, mode,
-                                    superblockFactor, hardwareProfile,
-                                    allowContiguousModel, resources, layout,
-                                    stridedAlreadyClaimed, outContiguousOps);
-    }
-    if (pipelinedSimd && !resources.contiguousMemoryClaimed &&
-        !resources.stridedMemoryClaimed &&
-        profile.independentLoadGroupBytesPerCycle > 0.0) {
+    // Runs before the load-group curve below, and before the masked-copy curve
+    // further down, so both can see which accesses this pass already priced.
+    mapStridedShortMemoryCompletion(stage, work, profile, resources, simd,
+                                    layout, stridedAlreadyClaimed);
+    // Unmasked StridedWide accesses are claimed by their own calibrated
+    // closed form, BEFORE the layout-memory curves: a profile that carries an
+    // unmasked strided_wide fingerprint would otherwise price the same bytes
+    // twice.  Masked StridedWide keeps the masked layout-memory curves.
+    // Claims share the strided receipts so the masked-copy floor and
+    // the layout curves below yield on them.
+    mapStridedWideMemoryCompletion(stage, work, profile, resources, simd,
+                                   superblockFactor, layout,
+                                   stridedAlreadyClaimed);
+    // The store-group curve below must not price a store this pass already did.
+    const bool storesClaimedByClosedForm = std::any_of(
+        stridedAlreadyClaimed.begin(), stridedAlreadyClaimed.end(),
+        [](const StageMemoryAccess *access) { return access->store; });
+    if (pipelinedSimd && profile.independentLoadGroupBytesPerCycle > 0.0) {
       std::vector<const StageMemoryAccess *> flatPrefix;
       bool reachedFirstLoad = false;
       bool allLoadsRankOne = true;
@@ -2060,6 +1897,63 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         layout.loadBytes += coveredBytes;
         layout.loadOperations += coveredOperations;
         layout.loadWarpInstructions += coveredWarpInstructions;
+      }
+    }
+
+    if (pipelinedSimd && !storesClaimedByClosedForm &&
+        !profile.pipelinedStridedStoreGroupsByRowStrideBytes.empty()) {
+      double operations = 0.0;
+      double bytes = 0.0;
+      double warpInstructions = 0.0;
+      int64_t rowStrideBytes = 0;
+      int64_t rows = 0;
+      bool allStoresCovered = work.storeOperations > 0.0;
+      for (const StageMemoryAccess &access : work.memoryAccesses) {
+        if (!access.store || access.count <= 0.0)
+          continue;
+        auto shape = accessShape(access);
+        const int64_t accessStride = access.rowStrideBytes();
+        const int64_t accessRows = access.rowCount();
+        if (!shape || access.elementBits != 32 || !access.masked ||
+            access.layoutClass() !=
+                StageMemoryAccess::LayoutClass::StridedShort ||
+            accessStride <= 0 || accessRows <= 0 ||
+            (rowStrideBytes != 0 && rowStrideBytes != accessStride) ||
+            (rows != 0 && rows != accessRows)) {
+          allStoresCovered = false;
+          break;
+        }
+        rowStrideBytes = accessStride;
+        rows = accessRows;
+        operations += access.count;
+        bytes += access.count * shape->first;
+        warpInstructions +=
+            access.count * llvm::divideCeil(shape->second, int64_t(32));
+      }
+      auto curve = profile.pipelinedStridedStoreGroupsByRowStrideBytes.find(
+          rowStrideBytes);
+      constexpr double tolerance = 1.0e-9;
+      const int64_t roundedOperations =
+          static_cast<int64_t>(std::llround(operations));
+      allStoresCovered &=
+          std::abs(operations - work.storeOperations) <= tolerance &&
+          std::abs(operations - roundedOperations) <= tolerance &&
+          curve != profile.pipelinedStridedStoreGroupsByRowStrideBytes.end();
+      if (allStoresCovered) {
+        const auto &fit = curve->second;
+        allStoresCovered = rows >= fit.minimumRows && rows <= fit.maximumRows &&
+                           roundedOperations >= fit.minimumStores &&
+                           roundedOperations <= fit.maximumStores;
+        if (allStoresCovered) {
+          resources.setup += fit.kernelStartupCycles;
+          resources.continuousStoreGroup +=
+              fit.firstStoreCycles +
+              (roundedOperations - 1) * fit.incrementalStoreCycles +
+              std::max<int64_t>(0, rows - 32) * fit.extraLaneCycles;
+          layout.storeBytes += bytes;
+          layout.storeOperations += operations;
+          layout.storeWarpInstructions += warpInstructions;
+        }
       }
     }
 
@@ -2328,25 +2222,10 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         }
       }
     } else {
-      // A disjoint pair's row credit is relative to its union. This path
-      // still prices the two tiles independently and cannot use that credit.
-      const bool genericTiles = layout.loadWarpInstructions == 0.0 &&
-                                curvedLoad.warpInstructions == 0.0 &&
-                                work.complementaryLoadWarpServiceCredit == 0.0;
-      const double rowCredit = genericTiles ? inactiveRowLoadWarpCredit : 0.0;
-      const SimtRecurrencePackedLoadAdjustment loadAdj =
-          genericTiles && stage.costModelKind ==
-                              StageCostModelKind::LoopCarriedRecurrence
-              ? computeSimtRecurrencePackedLoadAdjustment(work, profile)
-              : SimtRecurrencePackedLoadAdjustment{};
-      resources.genericGmLoadWarpInstructions = std::max(
-          0.0, work.loadWarpInstructions - loadAdj.packed16BitLoadSavings -
-                   loadAdj.mlpAccountedUnpackedWarps -
-                   layout.loadWarpInstructions - curvedLoad.warpInstructions -
-                   rowCredit);
-      resources.load +=
-          loadAdj.mlpLoadCycles + resources.genericGmLoadWarpInstructions /
-                                      profile.loadWarpInstructionsPerCycle;
+      resources.load += std::max(0.0, work.loadWarpInstructions -
+                                          layout.loadWarpInstructions -
+                                          curvedLoad.warpInstructions) /
+                        profile.loadWarpInstructionsPerCycle;
       resources.store += std::max(0.0, work.storeWarpInstructions -
                                            layout.storeWarpInstructions -
                                            curvedStore.warpInstructions) /
@@ -2421,13 +2300,14 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     if (wholeSimt &&
         stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
         profile.spillTransactionsPerCycle > 0.0) {
+      const double pressureFloor = peakLiveExcess(stage, profile) /
+                                   profile.spillTransactionsPerCycle *
+                                   profile.spillTransactionCoverage;
       const double alreadyOwned = resources.privateStackLoad +
                                   resources.privateStackStore +
                                   resources.privateStackCombinedFloor;
-      resources.spill = std::max(
-          resources.spill,
-          computeSimtRecurrenceSpillFloor(
-              work, profile, peakLiveExcess(stage, profile), alreadyOwned));
+      resources.spill = std::max(resources.spill,
+                                 std::max(0.0, pressureFloor - alreadyOwned));
     }
 
     if (work.indirectLoadCounts.empty() &&
@@ -2441,8 +2321,6 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         work.loadWarpInstructions = fitted;
         resources.load = fitted / fallbackLoadRate + resources.sharedLocalLoad +
                          resources.privateStackLoad;
-        resources.genericGmLoadWarpInstructions = 0.0;
-        resources.uniformScalarLoad = 0.0;
       }
     }
     if (work.indirectStoreCounts.empty() &&
@@ -2457,7 +2335,6 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         resources.store = fitted / fallbackStoreRate +
                           resources.sharedLocalStore +
                           resources.privateStackStore;
-        resources.uniformScalarStore = 0.0;
       }
     }
   }
@@ -2498,41 +2375,17 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         std::max(0.0, resources.predicate -
                           instructions / profile.predicateOperationsPerCycle);
   }
-  double recurrenceShuffleDependency = 0.0;
   if (calibratedReduction && work.reductionOperations == 0.0) {
     resources.reduction = *calibratedReduction;
   } else {
     const double simdReductionStartupOwners =
-        stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence
-            ? std::max(0.0, work.reductionOperations)
-            : std::min(1.0, std::max(0.0, work.reductionOperations));
-    const std::optional<double> linear1DSimdElements =
-        simd && stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence
-            ? computeSimdLinear1DReductionElements(work)
-            : std::nullopt;
-    if (simd && profile.reductionLaneStepsPerCycle > 0.0) {
-      const double reductionBody =
-          linear1DSimdElements
-              ? *linear1DSimdElements /
-                    (profile.reductionLaneStepsPerCycle / 8.0)
-              : work.shuffleLaneSteps / profile.reductionLaneStepsPerCycle;
-      resources.reduction =
-          simdReductionStartupOwners * profile.reductionOperationSetupCycles +
-          reductionBody;
-    } else {
-      resources.reduction =
-          work.shuffleLaneSteps / profile.shuffleLanesPerCycle;
-    }
-    if (simd && profile.largeRowTwoReductionCompletionCycles > 0.0 &&
-        work.reductionOperations == 2.0 &&
-        work.reductionGeometryCounts.size() == 1) {
-      const auto &[geometry, count] = *work.reductionGeometryCounts.begin();
-      const auto [rows, extent, elementBits] = geometry;
-      if (count > 0.0 && rows > profile.irregularTileSmallRowMaximumRows &&
-          extent > 1 && !llvm::isPowerOf2_64(extent) && elementBits == 32)
-        resources.reduction +=
-            count * profile.largeRowTwoReductionCompletionCycles;
-    }
+        std::min(1.0, std::max(0.0, work.reductionOperations));
+    resources.reduction =
+        simd && profile.reductionLaneStepsPerCycle > 0.0
+            ? simdReductionStartupOwners *
+                      profile.reductionOperationSetupCycles +
+                  work.shuffleLaneSteps / profile.reductionLaneStepsPerCycle
+            : work.shuffleLaneSteps / profile.shuffleLanesPerCycle;
     if (simd && profile.scalarizedMultiResultReductionMinimumExtent > 0 &&
         profile.scalarizedMultiResultReductionReferenceResults > 0 &&
         profile.scalarizedMultiResultReductionElementsPerCycle > 0.0) {
@@ -2542,12 +2395,7 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         const int64_t extent = std::get<1>(shape);
         const int64_t results = std::get<2>(shape);
         const int64_t bits = std::get<3>(shape);
-        // BiShengIR scalarizes 2D (rows > 1) multi-result reductions into a
-        // ~14 cyc/elem nested scalar loop across all measured extents
-        // (32..1024; 48x128 holdout +0.35%), whereas 1D (rows == 1)
-        // multi-result reductions lower to hardware vector VCMAX even for
-        // narrow extents (32..128).
-        if (count <= 0.0 || rows <= 1 ||
+        if (count <= 0.0 ||
             extent < profile.scalarizedMultiResultReductionMinimumExtent ||
             results < profile.scalarizedMultiResultReductionReferenceResults ||
             bits != 32)
@@ -2658,9 +2506,6 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
           resources.rowwiseReductionGroupBody = *body;
       }
     }
-    if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence)
-      recurrenceShuffleDependency = applyLoopCarriedRecurrenceReduction(
-          stage, work, profile, simd, superblockFactor, resources);
     if (!simd && stage.costModelKind == StageCostModelKind::RowwiseReduction &&
         resources.rowwiseReductionGroupBody == 0.0) {
       // The generic shuffleLaneSteps workload counts source lanes at every
@@ -2691,22 +2536,42 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
                                             static_cast<double>(extent - 1);
           resources.reduction =
               scalarReductionOps / add->second.throughput * add->second.factor;
+
           const int64_t participatingLanes = std::min(extent, warpWidth);
           int64_t shuffleDepth = 0;
           for (int64_t lanes = participatingLanes; lanes > 1;
                lanes = llvm::divideCeil(lanes, int64_t(2)))
             ++shuffleDepth;
-          resources.rowwiseShuffleService =
+          const double shuffleIssue =
               work.reductionOperations * static_cast<double>(rows) *
               static_cast<double>(participatingLanes - 1) /
               profile.shuffleLanesPerCycle;
-          resources.rowwiseShuffleDependency =
-              work.reductionOperations * static_cast<double>(shuffleDepth) *
-              profile.prefixScanStepLatencyCycles;
-          resources.shuffle = std::max(resources.rowwiseShuffleService,
-                                       resources.rowwiseShuffleDependency);
+          const double shuffleDependency = work.reductionOperations *
+                                           static_cast<double>(shuffleDepth) *
+                                           profile.prefixScanStepLatencyCycles;
+          resources.shuffle = std::max(shuffleIssue, shuffleDependency);
         }
       }
+    }
+    if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
+        stage.features.hasReduction && work.shuffleLaneSteps > 0.0) {
+      auto factorCurve =
+          profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps.find(
+              superblockFactor);
+      if (factorCurve !=
+          profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps.end())
+        resources.recurrenceGroupCriticalPath = interpolateOperationCost(
+            factorCurve->second,
+            static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
+      auto startupCurve =
+          profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
+              .find(superblockFactor);
+      if (startupCurve !=
+          profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
+              .end())
+        resources.recurrenceGroupStartup = interpolateOperationCost(
+            startupCurve->second,
+            static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
     }
   }
   if (calibratedReduction && work.reductionOperations > 0.0)
@@ -2810,24 +2675,20 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
       }
     }
   }
-  resources.issue = (countIssueInstructions(work, profile.issueWidth, simd,
-                                            profile.vectorWidthBits,
-                                            transposePricedViaWorkload) +
-                     transposeIssueInstructions) /
+  resources.issue = countIssueInstructions(work, profile.issueWidth, simd,
+                                           profile.vectorWidthBits) /
                     profile.issueOperationsPerCycle;
   resources.dot += resources.dotOperandGroup / superblockFactor;
   resources.prefixScanIssue =
       prefixScanIssuedInstructions / profile.issueOperationsPerCycle;
   resources.issue += resources.prefixScanIssue;
-  const double effectiveShuffle =
-      std::max(resources.shuffle, recurrenceShuffleDependency);
   if (stage.features.hasLoopCarriedDataDependency)
     resources.criticalPath = resources.scalar + resources.compute +
                              resources.predicate + resources.reduction +
-                             effectiveShuffle + resources.dot;
+                             resources.shuffle + resources.dot;
   else if (stage.features.hasReduction)
     resources.criticalPath = resources.compute + resources.predicate +
-                             resources.reduction + effectiveShuffle;
+                             resources.reduction + resources.shuffle;
   if (!simd && isContinuousMemoryStage(stage.costModelKind) &&
       resources.continuousStoreGroup == 0.0) {
     resources.storeLayoutService = storeLayoutService(
@@ -2836,6 +2697,8 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     // old flat-throughput bound without charging those bytes a second time.
     resources.store = std::max(resources.store, resources.storeLayoutService);
   }
+  mapMaskedStridedCopyCompletion(stage, work, profile, resources,
+                                 stridedAlreadyClaimed);
   return materializeControlFlow(stage, mode, resources, profile.controlFlow);
 }
 
@@ -2937,22 +2800,10 @@ mapOrdinaryReduction(const LogicalStage &stage,
                             implementation.superblockFactor,
                             implementation.mode == StageMode::SIMT &&
                                 !implementation.localScope,
-                            cycles, fitted, &hardware);
+                            cycles, fitted);
   if (!mapped)
     return std::nullopt;
   result.resources = *mapped;
-  if (mode == ReductionMode::SIMD &&
-      modeProfile.largeRowTwoReductionCompletionCycles > 0.0 &&
-      stage.workload.reductionOperations == 2.0 &&
-      stage.workload.reductionGeometryCounts.size() == 1) {
-    const auto &[geometry, count] =
-        *stage.workload.reductionGeometryCounts.begin();
-    const auto [rows, extent, elementBits] = geometry;
-    if (count > 0.0 && rows > modeProfile.irregularTileSmallRowMaximumRows &&
-        extent > 1 && !llvm::isPowerOf2_64(extent) && elementBits == 32)
-      result.resources.reduction +=
-          count * modeProfile.largeRowTwoReductionCompletionCycles;
-  }
   return result;
 }
 
@@ -2970,11 +2821,6 @@ static LogicalStage perAivStage(const LogicalStage &logical, int64_t parts) {
     for (const auto &[elements, count] : entry.second)
       counts[extent(elements)] += count;
     entry.second = std::move(counts);
-  }
-  for (TransposeWorkload &transpose : work.transposeWorkloads) {
-    const int64_t legacyBefore = transpose.legacyFallbackWorkElements();
-    transpose.logicalElements = extent(transpose.logicalElements);
-    transpose.legacyFallbackElementsOverride = extent(legacyBefore);
   }
   std::map<int64_t, double> predicates;
   for (const auto &[elements, count] : work.predicateCounts)
@@ -3061,208 +2907,18 @@ static double estimateStage(const LogicalStage &stage,
                             const HardwareProfile &profile, StageMode mode,
                             const StageResourceCycles &resources);
 
-static bool hasIndependentScalarReadBatch(const LogicalStage &stage,
-                                          double maxReads) {
-  const auto &work = stage.workload;
-  if (stage.costModelKind != StageCostModelKind::ScalarLoad ||
-      !stage.features.insideAutoBlockifyV1Loop || stage.features.hasLoop ||
-      stage.iterationCount != 1 || work.scalarLoadCount < 2.0 ||
-      work.scalarLoadCount > maxReads || work.loadBytes != 0.0 ||
-      work.storeBytes != 0.0 || work.scalarStoreCount != 0.0 ||
-      work.addressPatterns.empty() ||
-      work.addressPatterns.size() != work.scalarLoadCount ||
-      llvm::any_of(work.addressPatterns, [](const AddressPatternSummary &a) {
-        return a.memoryOp != "tt.load" || a.dependsOnLoadedValue;
-      }))
-    return false;
-
-  // The calibration covers unconditional, same-buffer i32 metadata reads.
-  Value basePointer;
-  size_t loads = 0;
-  for (Operation *op : stage.operations) {
-    auto load = dyn_cast<triton::LoadOp>(op);
-    if (!load)
-      continue;
-    if (load.getMask() || !load.getType().isInteger(32))
-      return false;
-    Value ptr = load.getPtr();
-    while (auto add = ptr.getDefiningOp<triton::AddPtrOp>())
-      ptr = add.getPtr();
-    if (basePointer && basePointer != ptr)
-      return false;
-    basePointer = ptr;
-    ++loads;
-  }
-  return loads == work.addressPatterns.size();
-}
-
-static double scalarReadGroupBody(const StageResourceCycles &resources,
-                                  double activePrograms) {
-  const double readWait = resources.uniformScalarLoad;
-  const double perProgram =
-      std::max(0.0, serialExecution(resources) - readWait);
-  const double extra = resources.operationCompletion +
-                       resources.privateStackCombinedFloor +
-                       controlBody(resources) + resources.spill;
-  // Resident programs can wait on independent reads in the same group, but
-  // each active program contributes its own instruction-issue work.
-  return std::max(readWait + activePrograms * perProgram,
-                  activePrograms * resources.issue) +
-         activePrograms * extra;
-}
-
-static double rowwiseSuperBlockBody(const LogicalStage &stage,
-                                    const StageResourceCycles &resources,
-                                    double activePrograms,
-                                    double gmLoadCyclesAdjustment = 0.0) {
-  const double uniformMemory =
-      resources.uniformScalarLoad + resources.uniformScalarStore;
-  const double shuffleBody = std::max(resources.rowwiseShuffleService,
-                                      resources.rowwiseShuffleDependency);
-  // Workload is per program but the resolved resource rates cover the group.
-  // Peel off program latency and the combined shuffle bound before scaling.
-  const double sharedWork =
-      resources.load + resources.store - uniformMemory +
-      std::max(0.0, resources.criticalPath - resources.fittedReductionLatency -
-                        shuffleBody) +
-      gmLoadCyclesAdjustment;
-  const double groupShuffle =
-      std::max(activePrograms * resources.rowwiseShuffleService,
-               resources.rowwiseShuffleDependency);
-  const double groupBody = resources.scalar + uniformMemory +
-                           resources.fittedReductionLatency + groupShuffle +
-                           activePrograms * sharedWork;
-  return iterations(stage) *
-         std::max(groupBody, activePrograms * resources.issue);
-}
-
-static void priceGridStrideTailBodies(const LogicalStage &stage,
-                                      const HardwareProfile &profile,
-                                      const StageModeProfile &modeProfile,
-                                      StageImplementationCost &cost) {
-  const auto &implementation = cost.implementation;
-  const int64_t factor = implementation.superblockFactor;
-  if (implementation.mode != StageMode::SIMT || implementation.localScope ||
-      implementation.aivSubblocks != 1 || factor <= 1 ||
-      !stage.features.insideAutoBlockifyV1Loop ||
-      !stage.features.insideGridStrideLoopBody ||
-      !cost.predicatedTailBodyCycles.empty())
-    return;
-
-  const auto &r = cost.resources;
-  if (r.continuousLoadGroup > 0.0 || r.continuousStoreGroup > 0.0 ||
-      r.indirectLoadGroup > 0.0 || r.sharedLayout > 0.0 ||
-      r.privateStackCombinedFloor > 0.0 || r.spill > 0.0 ||
-      controlBody(r) > 0.0)
-    return;
-
-  const auto &work = stage.workload;
-  const bool memoryStage =
-      stage.costModelKind == StageCostModelKind::ContinuousTileMemory ||
-      stage.costModelKind == StageCostModelKind::ContinuousTileStore;
-  const bool scanStage =
-      stage.costModelKind == StageCostModelKind::PrefixScan &&
-      (r.gridStridePrefixScanBody > 0.0 || r.scanCompletionCycles > 0.0) &&
-      r.load == 0.0 && r.store == 0.0;
-  if (!memoryStage && !scanStage)
-    return;
-  if (memoryStage &&
-      (work.memoryAccesses.empty() || stage.features.hasIndirectMemory ||
-       !llvm::all_of(work.memoryAccesses,
-                     [](const StageMemoryAccess &access) {
-                       return !access.masked && access.isFlatContiguous() &&
-                              !access.fromDotAccumulator &&
-                              access.dotConsumerPaths.empty();
-                     }) ||
-       // Reprice stages whose memory service is entirely covered by the
-       // generic instruction rates. Layout-specific receipts stay with their
-       // original estimator.
-       !fullyDescribed(r.load, r.genericGmLoadWarpInstructions /
-                                   modeProfile.loadWarpInstructionsPerCycle) ||
-       !fullyDescribed(r.store, work.storeWarpInstructions /
-                                    modeProfile.storeWarpInstructionsPerCycle)))
-    return;
-
-  // Retain the compiled factor's scan curve and one-time costs. Generic GM
-  // throughput uses the warps executing the predicated body in this round.
-  const auto rateFor = [](const std::map<int64_t, double> &curve,
-                          double fallback, int64_t warps) {
-    return curve.empty() ? fallback
-                         : interpolateOperationCost(
-                               curve, std::clamp(warps, curve.begin()->first,
-                                                 curve.rbegin()->first));
-  };
-  cost.predicatedTailBodyCycles.reserve(factor - 1);
-  for (int64_t activePrograms = 1; activePrograms < factor; ++activePrograms) {
-    auto tail = r;
-    if (memoryStage) {
-      const int64_t activeWarps = profile.baseSimtWarpCount * activePrograms;
-      tail.load =
-          r.genericGmLoadWarpInstructions /
-          rateFor(modeProfile.loadWarpInstructionsPerCycleByWarpCount,
-                  modeProfile.loadWarpInstructionsPerCycle, activeWarps);
-      tail.store =
-          work.storeWarpInstructions /
-          rateFor(modeProfile.storeWarpInstructionsPerCycleByWarpCount,
-                  modeProfile.storeWarpInstructionsPerCycle, activeWarps);
-    }
-    const double body =
-        estimateStage(stage, profile, StageMode::SIMT, tail) - tail.setup;
-    // Active programs share the same elapsed scan envelope as a full group.
-    const double completion = iterations(stage) * tail.scanCompletionCycles;
-    cost.predicatedTailBodyCycles.push_back(std::max(
-        activePrograms * iterations(stage) * tail.issue,
-        activePrograms * std::max(0.0, body - completion) + completion));
-  }
-  cost.formulaEvidence += "+grid_stride_active_program_tail";
-}
-
-static double
-applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
-                const StageImplementation &implementation,
-                const HardwareProfile &profile,
-                std::vector<double> *predicatedTailBodies = nullptr,
-                std::string *formulaEvidence = nullptr) {
+static double applySuperBlock(const LogicalStage &stage,
+                              const StageResourceCycles &resources,
+                              const StageImplementation &implementation,
+                              const HardwareProfile &profile,
+                              double stageCycles) {
   if (stage.iterationCount == 0)
     return 0.0;
-
-  const int64_t groupSize = implementation.superblockFactor;
-  if (implementation.mode == StageMode::SIMT && !implementation.localScope &&
-      groupSize > 1 && resources.uniformScalarLoad > 0.0 &&
-      hasIndependentScalarReadBatch(
-          stage, profile.simt.simtUniformLoadGroupMaxReads)) {
-    if (predicatedTailBodies) {
-      predicatedTailBodies->reserve(groupSize - 1);
-      for (int64_t active = 1; active < groupSize; ++active)
-        predicatedTailBodies->push_back(scalarReadGroupBody(resources, active));
-    }
-    if (formulaEvidence)
-      *formulaEvidence += "+overlapped_scalar_read_group_wait";
-    return resources.setup + scalarReadGroupBody(resources, groupSize);
-  }
-
-  const double stageCycles =
-      estimateStage(stage, profile, implementation.mode, resources);
   if (implementation.mode != StageMode::SIMT ||
       implementation.superblockFactor == 1)
     return stageCycles;
 
   const double factor = static_cast<double>(implementation.superblockFactor);
-  if ((resources.contiguousMemoryClaimed &&
-       resources.contiguousMemoryTotal > 0.0) ||
-      (resources.stridedMemoryClaimed && resources.stridedMemoryTotal > 0.0)) {
-    // ContiguousMemoryCostModel and StridedMemoryCostModel already evaluate all
-    // F programs on one core; only replicate residual non-memory terms.
-    auto grouped = resources;
-    for (double *term :
-         {&grouped.scalar, &grouped.load, &grouped.store, &grouped.sharedLayout,
-          &grouped.compute, &grouped.operationCompletion, &grouped.predicate,
-          &grouped.reduction, &grouped.scalarizedMultiResultReduction,
-          &grouped.sort, &grouped.shuffle, &grouped.dot,
-          &grouped.privateStackCombinedFloor, &grouped.issue})
-      *term *= factor;
-    return estimateStage(stage, profile, implementation.mode, grouped);
-  }
   if (stage.costModelKind == StageCostModelKind::RowwiseReduction &&
       resources.rowwiseReductionGroupBody > 0.0)
     return stageCycles;
@@ -3281,16 +2937,68 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
     return fixed + std::max(oneGroupLatency,
                             factor * iterations(stage) * resources.issue);
   }
-  if (stage.costModelKind == StageCostModelKind::RowwiseReduction)
-    return fixed + rowwiseSuperBlockBody(stage, resources, factor);
-  if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence)
-    return estimateRecurrenceSuperBlockCycles(
-        stage, resources, fixed, factor, controlBody(resources),
-        stage.workload.scalarLoadCount > 0.0
-            ? simtUniformLoadCycles(stage.workload.scalarLoadCount,
-                                    profile.simt)
-            : 0.0,
-        profile.simt.prefixScanDependencyFactor);
+  if (stage.costModelKind == StageCostModelKind::RowwiseReduction &&
+      resources.rowwiseReductionGroupBody == 0.0) {
+    int64_t dependencyCopies = implementation.superblockFactor;
+    bool exactGeometry = !stage.workload.reductionGeometryCounts.empty();
+    int64_t maximumLaneChunks = 1;
+    for (const auto &[shape, count] : stage.workload.reductionGeometryCounts) {
+      const int64_t extent = std::get<1>(shape);
+      if (count <= 0.0 || extent <= 1) {
+        exactGeometry = false;
+        break;
+      }
+      const int64_t lanesCoveredByResidentGroup =
+          std::max<int64_t>(1, profile.baseSimtWarpCount) *
+          implementation.superblockFactor * 32;
+      maximumLaneChunks = std::max(maximumLaneChunks,
+                                   static_cast<int64_t>(llvm::divideCeil(
+                                       extent, lanesCoveredByResidentGroup)));
+    }
+    if (exactGeometry)
+      dependencyCopies =
+          std::min<int64_t>(implementation.superblockFactor, maximumLaneChunks);
+    const double oneGroupDependency =
+        iterations(stage) *
+        std::max(resources.scalar + resources.load + resources.store +
+                     resources.criticalPath,
+                 resources.issue);
+    return fixed +
+           std::max(static_cast<double>(dependencyCopies) * oneGroupDependency,
+                    factor * iterations(stage) * resources.issue);
+  }
+  // A recurrence is serial inside one logical program.
+  if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence) {
+    const double oneProgramExecution =
+        resources.scalar + resources.load + resources.store + resources.atomic +
+        resources.sharedLayout + resources.compute + resources.predicate +
+        resources.reduction + resources.shuffle + resources.dot +
+        controlBody(resources) + resources.spill;
+    // A measured indirect-load group replaces the corresponding analytical load
+    // instructions.
+    const double recurrenceMemoryService =
+        resources.load + resources.store + resources.atomic +
+        resources.continuousLoadGroup + resources.continuousStoreGroup +
+        resources.indirectLoadGroup + resources.sharedLayout;
+    const double oneProgramDependency =
+        resources.criticalPath > 0.0
+            ? std::max(resources.criticalPath + recurrenceMemoryService,
+                       resources.issue)
+            : std::max(oneProgramExecution, resources.issue);
+    const double groupBody = std::max(
+        {oneProgramDependency, factor * oneProgramExecution,
+         factor * resources.issue, resources.recurrenceGroupCriticalPath});
+    // A factor-F whole-kernel recurrence has a completion tail at the end of
+    // each resident SuperBlock group.  The resource envelope prices the
+    // steady-state body but not this dependent reduction completion.  For a
+    // local SIMT scope the runtime scheduler owns the tail because only it
+    // knows the actual short-work logical-program regime.
+    double recurrenceCompletion =
+        implementation.superblockFactor == 2 ? 2200.0 : 0.0;
+    return fixed + resources.recurrenceGroupStartup + recurrenceCompletion +
+           iterations(stage) *
+               (groupBody + factor * resources.privateStackCombinedFloor);
+  }
   if ((stage.costModelKind == StageCostModelKind::ContinuousTileMemory ||
        stage.costModelKind == StageCostModelKind::ContinuousTileStore ||
        stage.costModelKind == StageCostModelKind::ContinuousShortLoad ||
@@ -3301,8 +3009,7 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
       (resources.continuousLoadGroup > 0.0 ||
        resources.continuousStoreGroup > 0.0 ||
        resources.indirectLoadGroup > 0.0)) {
-    // Keep measured group envelopes. The generic source grid-stride load
-    // curve contributes one logical program to the indirect-load total.
+    // Measured envelopes already cover F programs.
     auto grouped = resources;
     for (double *term :
          {&grouped.scalar, &grouped.load, &grouped.store, &grouped.sharedLayout,
@@ -3311,28 +3018,7 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
           &grouped.sort, &grouped.shuffle, &grouped.dot,
           &grouped.privateStackCombinedFloor, &grouped.issue})
       *term *= factor;
-    const double perProgramLoad = resources.gridStrideIndirectLoadPerProgram;
-    if (perProgramLoad <= 0.0 || implementation.localScope ||
-        implementation.aivSubblocks != 1 ||
-        !stage.features.insideAutoBlockifyV1Loop)
-      return estimateStage(stage, profile, implementation.mode, grouped);
-
-    const double otherIndirectLoad =
-        resources.indirectLoadGroup - perProgramLoad;
-    auto estimateGroup = [&](int64_t programsInGroup) {
-      grouped.indirectLoadGroup =
-          otherIndirectLoad + programsInGroup * perProgramLoad;
-      return estimateStage(stage, profile, implementation.mode, grouped);
-    };
-    if (predicatedTailBodies && !stage.features.hasDot) {
-      predicatedTailBodies->reserve(implementation.superblockFactor - 1);
-      // Keep the existing full-group prices for other resources in the tail.
-      for (int64_t active = 1; active < implementation.superblockFactor;
-           ++active)
-        predicatedTailBodies->push_back(
-            std::max(0.0, estimateGroup(active) - fixed));
-    }
-    return estimateGroup(implementation.superblockFactor);
+    return estimateStage(stage, profile, implementation.mode, grouped);
   }
   const double body = std::max(0.0, stageCycles - fixed);
   // Resource rates describe aggregate throughput of the selected VF (already
@@ -3354,72 +3040,6 @@ static double estimateStageBase(const LogicalStage &stage,
   const double count = iterations(stage);
   if (count == 0.0)
     return 0.0;
-  if (r.stridedMemoryClaimed && r.stridedMemoryTotal > 0.0) {
-    // stridedMemoryTotal already spans all `count` iterations of one wave.
-    const double memTotal =
-        r.stridedMemoryTotal +
-        count * (r.load + r.store + r.continuousLoadGroup +
-                 r.continuousStoreGroup + r.indirectLoadGroup + r.sharedLayout);
-    if (mode == StageMode::SIMD) {
-      const double compTotal = count * (r.scalar + r.predicate + r.compute +
-                                        r.dot + r.reduction + r.shuffle);
-      return r.setup + std::max({memTotal, compTotal, count * r.issue});
-    }
-    const double compTotal =
-        count * (r.scalar + r.compute + r.predicate + r.reduction + r.shuffle +
-                 r.dot + r.atomic);
-    return r.setup + std::max({memTotal, compTotal, count * r.issue});
-  }
-  if (r.contiguousMemoryClaimed && r.contiguousMemoryTotal > 0.0) {
-    // contiguousMemoryTotal already spans all `count` iterations of one wave.
-    const double memTotal =
-        r.contiguousMemoryTotal +
-        count * (r.load + r.store + r.continuousLoadGroup +
-                 r.continuousStoreGroup + r.indirectLoadGroup + r.sharedLayout);
-    if (stage.costModelKind == StageCostModelKind::PrefixScan) {
-      const double scanExec = r.compute + r.predicate + r.reduction + r.shuffle;
-      const double scanCrit = std::max(scanExec, r.prefixScanCriticalPath);
-      return r.setup +
-             std::max(memTotal + count * (r.scalar + r.scanCompletionCycles +
-                                          scanCrit),
-                      count * r.issue);
-    }
-    if (mode == StageMode::SIMD) {
-      if (stage.costModelKind == StageCostModelKind::RowwiseReduction &&
-          !stage.features.hasLoop) {
-        const double vectorExec =
-            r.predicate + std::max(r.compute + r.dot, r.reduction + r.shuffle) +
-            r.irregularPhysicalMaterialization + r.irregularTailMaterialization;
-        return r.setup +
-               std::max({memTotal + count * vectorExec,
-                         count * r.irregularMaskedTileFloor,
-                         count * (r.scalar + r.predicate), count * r.issue});
-      }
-      // In memory-dominated SIMD stages (including loop reductions whose
-      // red_overhead is already inside contiguousMemoryTotal), overlap
-      // lightweight compute with GM transfer and let heavier compute dominate.
-      const double compTotal = count * (r.scalar + r.predicate + r.compute +
-                                        r.dot + r.reduction + r.shuffle);
-      return r.setup + std::max({memTotal, compTotal, count * r.issue});
-    }
-    // SIMT
-    if (stage.features.hasLoop && stage.iterationCount > 1 &&
-        !stage.features.hasDot) {
-      // In memory-dominated SIMT loops, lightweight elementwise ALU (acc += x)
-      // and loop red_delta(W, I) overlap with or are already included inside
-      // contiguousMemoryTotal; only let non-memory compute dominate if heavier.
-      const double compTotal =
-          stage.features.hasReduction
-              ? count * (r.scalar + r.compute + r.predicate + r.atomic)
-              : count * (r.scalar + r.compute + r.predicate + r.reduction +
-                         r.shuffle + r.dot + r.atomic);
-      return r.setup + std::max({memTotal, compTotal, count * r.issue});
-    }
-    const double compTotal =
-        count * (r.scalar + r.compute + r.predicate + r.reduction + r.shuffle +
-                 r.dot + r.atomic);
-    return r.setup + std::max(memTotal + compTotal, count * r.issue);
-  }
   const double serial = r.setup + count * serialBody(r);
   switch (stage.costModelKind) {
   case StageCostModelKind::VectorIssue:
@@ -3473,9 +3093,30 @@ static double estimateStageBase(const LogicalStage &stage,
                                r.scalar + r.predicate});
     }
     return serial;
-  case StageCostModelKind::LoopCarriedRecurrence:
-    return estimateRecurrenceStageBaseCycles(stage, r, mode, profile, count,
-                                             serialBody(r));
+  case StageCostModelKind::LoopCarriedRecurrence: {
+    // Loads, stores and layout conversion feed the next recurrence value.
+    const double recurrenceMemoryService =
+        r.load + r.store + r.continuousLoadGroup + r.continuousStoreGroup +
+        r.indirectLoadGroup + r.sharedLayout;
+    const double dependencyFactor =
+        mode == StageMode::SIMD ? profile.simd.prefixScanDependencyFactor
+                                : profile.simt.prefixScanDependencyFactor;
+    const double scanDependency =
+        std::max(r.prefixScanCriticalPath,
+                 r.scanShuffle * std::max(1.0, dependencyFactor));
+    const double dependencyBody = std::max(r.criticalPath, scanDependency);
+    const double analyticalCritical =
+        dependencyBody > 0.0
+            ? std::max(dependencyBody + recurrenceMemoryService + r.atomic,
+                       r.issue)
+            : serialBody(r);
+    const double critical =
+        std::max(analyticalCritical, r.recurrenceGroupCriticalPath);
+    // Workload is already the aggregate work of all owned loops divided by
+    // count.  The runtime scheduler adds the completion envelope after it
+    // knows the actual resident iteration count.
+    return r.setup + r.recurrenceGroupStartup + count * critical;
+  }
   case StageCostModelKind::RowwiseReduction:
     if (mode == StageMode::SIMT && r.multiResultReductionGroupBody > 0.0)
       return r.setup +
@@ -3503,13 +3144,11 @@ static double estimateStageBase(const LogicalStage &stage,
                                  r.continuousStoreGroup + r.indirectLoadGroup +
                                  r.sharedLayout;
       return r.setup +
-             count *
-                 std::max(r.scanCompletionCycles + r.gridStridePrefixScanBody +
-                              (mode == StageMode::SIMT ? ownedMemory : 0.0),
-                          r.issue);
+             count * std::max(r.gridStridePrefixScanBody +
+                                  (mode == StageMode::SIMT ? ownedMemory : 0.0),
+                              r.issue);
     }
-    if (r.scanCompletionCycles == 0.0 && r.scanFormulaCounts.empty() &&
-        mode == StageMode::SIMT &&
+    if (r.scanCompletionCycles == 0.0 && mode == StageMode::SIMT &&
         stage.scheduleKind == StageScheduleKind::StraightLine &&
         !stage.features.isGridStrideLoopShell &&
         !stage.features.insideGridStrideLoopBody &&
@@ -3580,16 +3219,10 @@ static double estimateStage(const LogicalStage &stage,
   base.divergence = 0.0;
   base.synchronization = 0.0;
   base.spill = 0.0;
-  const double extraSpill =
-      (((r.contiguousMemoryClaimed && r.contiguousMemoryTotal > 0.0) ||
-        (r.stridedMemoryClaimed && r.stridedMemoryTotal > 0.0)) &&
-       mode == StageMode::SIMT)
-          ? 0.0
-          : r.spill;
   return estimateStageBase(stage, profile, mode, base) +
          iterations(stage) *
              (r.operationCompletion + r.privateStackCombinedFloor +
-              controlBody(r) + extraSpill);
+              controlBody(r) + r.spill);
 }
 
 static bool modeSupportsPrefixScan(const LogicalStage &stage,
@@ -3744,6 +3377,34 @@ bool StageMemoryLayoutCost::isValid() const {
   return std::isfinite(firstCycles) && firstCycles >= 0.0 &&
          std::isfinite(incrementalCycles) && incrementalCycles >= 0.0 &&
          minCount >= 1 && maxCount >= minCount && !evidence.empty();
+}
+
+bool PipelinedStridedStoreGroupCost::isValid() const {
+  return std::isfinite(kernelStartupCycles) && kernelStartupCycles >= 0.0 &&
+         std::isfinite(firstStoreCycles) && firstStoreCycles > 0.0 &&
+         std::isfinite(incrementalStoreCycles) &&
+         incrementalStoreCycles > 0.0 && std::isfinite(extraLaneCycles) &&
+         extraLaneCycles >= 0.0 && minimumRows > 0 &&
+         maximumRows >= minimumRows && minimumStores > 0 &&
+         maximumStores >= minimumStores && !evidence.empty();
+}
+
+bool MaskedStridedCopyCompletionCost::isValid() const {
+  return std::isfinite(baseSystemCycles) && baseSystemCycles > 0.0 &&
+         std::isfinite(additionalRowSystemCycles) &&
+         additionalRowSystemCycles >= 0.0 && minimumRows > 0 &&
+         maximumRows >= minimumRows && minimumIterations > 0 &&
+         maximumIterations >= minimumIterations && !evidence.empty();
+}
+
+std::optional<double>
+MaskedStridedCopyCompletionCost::evaluate(int64_t rows,
+                                          int64_t iterations) const {
+  if (!isValid() || rows < minimumRows || rows > maximumRows ||
+      iterations < minimumIterations || iterations > maximumIterations)
+    return std::nullopt;
+  return baseSystemCycles +
+         static_cast<double>(rows - minimumRows) * additionalRowSystemCycles;
 }
 
 bool SimtSourceFit::isValid() const {
@@ -3973,15 +3634,10 @@ bool StageModeProfile::isValid(StageMode mode) const {
                        static_cast<double>(vectorWidthBits),
                        static_cast<double>(vectorWidth),
                        static_cast<double>(issueWidth)}) ||
-      !finiteNonNegative(
-          {loadOperationSetupCycles, storeOperationSetupCycles,
-           reductionOperationSetupCycles, reductionLaneStepsPerCycle,
-           simtUniformLoadGroupMaxReads, largeRowTwoReductionCompletionCycles,
-           maskedAccumulatorReductionCompletionSetupCycles,
-           independentLoopExpDivPairCyclesPerElement,
-           independentLoopPredicateSelectCyclesPerElement,
-           straightLinePrefixScanKernelCompletionCycles,
-           nonUnitPrefixScanKernelCompletionCycles}) ||
+      !finiteNonNegative({loadOperationSetupCycles, storeOperationSetupCycles,
+                          reductionOperationSetupCycles,
+                          reductionLaneStepsPerCycle,
+                          maskedAccumulatorReductionCompletionSetupCycles}) ||
       maximumReversePrefixScanExtent < 0)
     return false;
   const bool hasScalarizedMultiResultReduction =
@@ -4162,10 +3818,6 @@ bool StageModeProfile::isValid(StageMode mode) const {
     if (!(loadBytesPerCycle > 0.0 && storeBytesPerCycle > 0.0 &&
           reductionLaneStepsPerCycle > 0.0))
       return false;
-    if (!finiteNonNegative(
-            {independentStridedLoadSmallGridStartupCycles.value_or(0.0),
-             tiny16BitSecondLoadStartupCycles}))
-      return false;
     const bool hasIndependentLoadGroup =
         independentLoadGroupKernelStartupCycles != 0.0 ||
         independentLoadGroupIterationStartupCycles != 0.0 ||
@@ -4225,10 +3877,25 @@ bool StageModeProfile::isValid(StageMode mode) const {
                       });
              })))
       return false;
+    if (!llvm::all_of(pipelinedStridedStoreGroupsByRowStrideBytes,
+                      [](const auto &entry) {
+                        return entry.first > 0 && entry.second.isValid();
+                      }))
+      return false;
   } else if (!(loadWarpInstructionsPerCycle > 0.0 &&
                storeWarpInstructionsPerCycle > 0.0)) {
     return false;
   }
+  auto validMaskedStridedCopyCurves = [](const auto &curves) {
+    return llvm::all_of(curves, [](const auto &entry) {
+      return entry.first > 0 && entry.second.isValid();
+    });
+  };
+  if (!validMaskedStridedCopyCurves(
+          maskedStridedLoadCopyCompletionByStrideBytes) ||
+      !validMaskedStridedCopyCurves(
+          maskedStridedStoreCopyCompletionByStrideBytes))
+    return false;
   const bool hasRecurrenceGroupCurve =
       !recurrenceReductionGroupCyclesByFactorAndLaneSteps.empty() ||
       !recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps.empty();
@@ -4371,10 +4038,6 @@ bool StageModeProfile::isValid(StageMode mode) const {
              segmentedIndirectLoadGroupCyclesByFactorSegmentsAndContiguousElements) &&
          validFactorSurfaces(
              segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements) &&
-         validFactorSurfaces(
-             segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements) &&
-         validFactorSurfaces(
-             segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements) &&
          validFactorCurves(gridStrideDotCyclesByFactorAndFlops) &&
          validFactorCurves(gridStrideDotStartupCyclesByFactorAndFlops) &&
          validPositiveKeyTree(rowwiseReductionGroupCyclesByFactorRowsAndExtent,
@@ -4462,24 +4125,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
   table.simdLoadOperationStartupCycles = profile.simd.loadOperationSetupCycles;
   table.simdIndependentLoadGroupKernelStartupCycles =
       profile.simd.independentLoadGroupKernelStartupCycles;
-  table.simdTiny16BitSecondLoadStartupCycles =
-      profile.simd.tiny16BitSecondLoadStartupCycles;
-  table.simdIndependentLoadGroupIterationStartupCycles =
-      profile.simd.independentLoadGroupIterationStartupCycles;
-  table.simdIndependentLoadGroupBytesPerCycle =
-      profile.simd.independentLoadGroupBytesPerCycle;
-  table.simdIndependentStridedLoadSmallGridStartupCycles =
-      profile.simd.independentStridedLoadSmallGridStartupCycles;
-  table.simdIndependentLoopExpDivPairCyclesPerElement =
-      profile.simd.independentLoopExpDivPairCyclesPerElement;
-  table.simdIndependentLoopPredicateSelectCyclesPerElement =
-      profile.simd.independentLoopPredicateSelectCyclesPerElement;
   table.simtStraightLinePrefixScanElementsPerCycle =
       profile.simt.straightLinePrefixScanElementsPerCycle;
-  table.simtStraightLinePrefixScanKernelCompletionCycles =
-      profile.simt.straightLinePrefixScanKernelCompletionCycles;
-  table.simdNonUnitPrefixScanKernelCompletionCycles =
-      profile.simd.nonUnitPrefixScanKernelCompletionCycles;
   table.simtStraightLinePrefixScanCompletionEvidence =
       profile.simt.straightLinePrefixScanCompletionEvidence;
   table.wholeSimdCompletionCurves = profile.simd.wholeSimdCompletionCurves;
@@ -4496,7 +4143,14 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       profile.simd.irregularTileLargeWorkingSetFullPhysicalMinimumBytes;
   table.simdIrregularTileCompletionEvidence =
       profile.simd.irregularTileCompletionEvidence;
-  populateRecurrenceCostTableFields(table, profile);
+  table.simtGridStrideResidentMemoryMaximumBytes =
+      profile.simt.gridStrideResidentMemoryMaximumBytes;
+  table.simtGridStrideResidentLoadWarpInstructionsPerCycle =
+      profile.simt.gridStrideResidentLoadWarpInstructionsPerCycle;
+  table.simtGridStrideResidentStoreWarpInstructionsPerCycle =
+      profile.simt.gridStrideResidentStoreWarpInstructionsPerCycle;
+  table.simtGridStrideResidentMemoryEvidence =
+      profile.simt.gridStrideResidentMemoryEvidence;
   table.simtGridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry =
       profile.simt
           .gridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry;
@@ -4543,44 +4197,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       profile.simd.mixedParentMemoryCyclesPerExcessIteration;
   table.mixedParentMemoryCompletionEvidence =
       profile.simd.mixedParentMemoryCompletionEvidence;
-  table.contiguousMemoryParameters = profile.contiguousMemoryParameters;
-  table.stridedMemoryParameters = profile.stridedMemoryParameters;
-  const bool kernelHasSpecializedNonContigStage =
-      llvm::any_of(partition.stages, [](const LogicalStage &st) {
-        if (st.features.hasIndirectMemory || st.features.hasDot ||
-            st.features.hasPrefixScan || st.features.hasAtomicMemory ||
-            (st.costModelKind == StageCostModelKind::RowwiseReduction &&
-             !st.features.hasLoop) ||
-            (st.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
-             (st.features.loopBackedgeCount > 1 ||
-              st.workload.loopBackedges > 1.0)))
-          return true;
-        return llvm::any_of(
-            st.workload.memoryAccesses, [](const StageMemoryAccess &a) {
-              return a.count > 0.0 && !a.shape.empty() && a.elementBits > 0 &&
-                     !a.isFlatContiguous() && !a.isRuntimeRowContiguous();
-            });
-      });
-  const bool kernelHasHardSpecializedNonStridedStage =
-      llvm::any_of(partition.stages, [](const LogicalStage &st) {
-        return st.features.hasDot || st.features.hasIndirectMemory ||
-               st.features.hasPrefixScan || st.features.hasAtomicMemory ||
-               (st.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
-                (st.features.loopBackedgeCount > 1 ||
-                 st.workload.loopBackedges > 1.0));
-      });
-  const bool kernelHasStraightLineReduction =
-      llvm::any_of(partition.stages, [](const LogicalStage &st) {
-        return st.costModelKind == StageCostModelKind::RowwiseReduction &&
-               !st.features.hasLoop;
-      });
-  const bool kernelHasUserLoop =
-      llvm::any_of(partition.stages, [](const LogicalStage &st) {
-        return st.costModelKind != StageCostModelKind::AutoBlockifyLoop &&
-               (st.features.hasLoop || st.iterationCount > 1);
-      });
   llvm::StringSet<> stageIds;
-  SimtProfileCache simtProfiles;
 
   for (const LogicalStage &stage : partition.stages) {
     if (stage.id.empty() || !stageIds.insert(stage.id).second)
@@ -4632,16 +4249,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
     logicalCost.localSimtFactors = stage.localSimtFactors;
 
     llvm::SmallVector<StageImplementation> implementations;
-    const bool simdAtomicLowerable = llvm::none_of(
-        stage.workload.atomicWorkloads, [](const AtomicWorkload &atomic) {
-          return atomic.kind == "fadd" && atomic.dataType == "f32" &&
-                 atomic.resultUsed;
-        });
-    const bool simdPrefixScanLowerable =
-        llvm::none_of(stage.workload.prefixScanCounts, [](const auto &entry) {
-          return entry.second > 0.0 && std::get<3>(entry.first) > 1;
-        });
-    if (stage.simdLegal && simdAtomicLowerable && simdPrefixScanLowerable &&
+    if (stage.simdLegal &&
         modeSupportsPrefixScan(stage, profile.simd, StageMode::SIMD))
       implementations.push_back({StageMode::SIMD, 1, false});
     if (stage.simtLegal)
@@ -4670,50 +4278,19 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         return llvm::createStringError(std::errc::invalid_argument,
                                        "Stage '%s' has an illegal candidate",
                                        stage.id.c_str());
-      const StageModeProfile &modeProfile = resolveModeProfile(
+      const StageModeProfile modeProfile = resolveModeProfile(
           profile, implementation,
           stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
-              stage.workload.dotFlops > 0.0,
-          simtProfiles);
+              stage.workload.dotFlops > 0.0);
       const LogicalStage executionStage =
           perAivStage(stage, implementation.aivSubblocks);
       const StageMemoryCost fitted = IndirectGatherMemoryCostModel().cost(
           executionStage, profile, implementation);
-      std::vector<ContiguousOpDesc> claimedContiguousOps;
-      std::vector<StridedOpDesc> claimedStridedOps;
-      bool stridedHasLoopAccum = true;
-      const bool allowContiguousForStage =
-          !(kernelHasSpecializedNonContigStage && !stage.features.hasLoop &&
-            stage.iterationCount <= 1 &&
-            (stage.workload.loadBytes + stage.workload.storeBytes) <= 4096.0);
-      const bool stageIsStandaloneStridedShort =
-          !kernelHasUserLoop &&
-          stage.costModelKind != StageCostModelKind::RowwiseReduction &&
-          llvm::any_of(
-              stage.workload.memoryAccesses,
-              [](const StageMemoryAccess &a) {
-                return a.hasStaticLayout() &&
-                       StridedMemoryCostModel::isAccessEligible(a) &&
-                       a.layoutClass() ==
-                           StageMemoryAccess::LayoutClass::StridedShort;
-              }) &&
-          llvm::none_of(stage.workload.memoryAccesses,
-                        [](const StageMemoryAccess &a) {
-                          return a.layoutClass() ==
-                                 StageMemoryAccess::LayoutClass::StridedWide;
-                        });
-      const bool blockStridedForStraightLine =
-          !stage.features.hasLoop && stage.iterationCount <= 1 &&
-          (kernelHasHardSpecializedNonStridedStage ||
-           (kernelHasStraightLineReduction && !stageIsStandaloneStridedShort));
-      const bool allowStridedForStage = !blockStridedForStraightLine;
       std::optional<StageResourceCycles> resources = mapWorkload(
           executionStage, modeProfile, implementation.mode,
           implementation.superblockFactor,
           implementation.mode == StageMode::SIMT && !implementation.localScope,
-          std::nullopt, fitted, &profile, &claimedContiguousOps,
-          allowContiguousForStage, &claimedStridedOps, &stridedHasLoopAccum,
-          allowStridedForStage);
+          std::nullopt, fitted);
       if (!resources)
         continue;
       auto mapping =
@@ -4726,43 +4303,6 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         resources = calibrated->resources;
       StageImplementationCost cost;
       cost.implementation = implementation;
-      cost.contiguousOps = std::move(claimedContiguousOps);
-      cost.contiguousMemoryStageCycles = resources->contiguousMemoryTotal;
-      cost.stridedOps = std::move(claimedStridedOps);
-      cost.stridedMemoryStageCycles = resources->stridedMemoryTotal;
-      cost.stridedHasLoopAccum = stridedHasLoopAccum;
-      const int64_t factor = implementation.superblockFactor;
-      if (implementation.mode == StageMode::SIMT &&
-          !implementation.localScope && implementation.aivSubblocks == 1 &&
-          factor > 1 &&
-          stage.costModelKind == StageCostModelKind::RowwiseReduction &&
-          stage.features.insideAutoBlockifyV1Loop && !stage.features.hasDot &&
-          resources->rowwiseReductionGroupBody <= 0.0 && !fitted.densityRange) {
-        const auto &loadRates =
-            modeProfile.loadWarpInstructionsPerCycleByWarpCount;
-        const int64_t baseWarps =
-            std::max<int64_t>(1, profile.baseSimtWarpCount);
-        const double genericLoadWork = resources->genericGmLoadWarpInstructions;
-        cost.predicatedTailBodyCycles.reserve(factor - 1);
-        for (int64_t activePrograms = 1; activePrograms < factor;
-             ++activePrograms) {
-          double gmLoadCyclesAdjustment = 0.0;
-          if (genericLoadWork > 0.0 && !loadRates.empty()) {
-            const int64_t activeWarps = baseWarps * activePrograms;
-            const double tailRate = interpolateOperationCost(
-                loadRates, std::clamp(activeWarps, loadRates.begin()->first,
-                                      loadRates.rbegin()->first));
-            if (tailRate > 0.0)
-              gmLoadCyclesAdjustment =
-                  genericLoadWork / tailRate -
-                  genericLoadWork / modeProfile.loadWarpInstructionsPerCycle;
-          }
-          const double body =
-              rowwiseSuperBlockBody(executionStage, *resources, activePrograms,
-                                    gmLoadCyclesAdjustment);
-          cost.predicatedTailBodyCycles.push_back(std::max(0.0, body));
-        }
-      }
       cost.calibratedTailReduction = calibrated && calibrated->tail;
       cost.calibratedFirstReduction = calibrated && calibrated->first;
       cost.calibratedMiddleReduction = calibrated && calibrated->middle;
@@ -4835,10 +4375,9 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       if (resources->maskedLoadStoreReadModifyWrite > 0.0)
         cost.formulaEvidence +=
             "+simd_masked_load_store_read_modify_write_completion";
-      if (resources->contiguousMemoryClaimed)
-        cost.formulaEvidence += "+contiguous_memory_v2";
-      if (resources->stridedMemoryClaimed)
-        cost.formulaEvidence += "+strided_memory_v1";
+      if (resources->swideLoadCompletion > 0.0 ||
+          resources->swideStoreCompletion > 0.0)
+        cost.formulaEvidence += "+strided_wide_completion";
       if (!stage.workload.segmentedIndirectLoadCounts.empty())
         cost.formulaEvidence +=
             resources->indirectMemoryAnalyticalFallback
@@ -4863,10 +4402,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence += "+elementwise_workload";
 
       bool usedSaturatedComputeFallback = false;
-      bool hasUnprofiledExecution = resources->hasUnprofiledTranspose;
-      const bool transposePricedViaWorkload =
-          resources->hasLegacyTransposeFallback ||
-          resources->hasAbsorbedCubeDotTranspose;
+      bool hasUnprofiledExecution = false;
       for (const auto &entry : stage.workload.operationCounts) {
         // generic.issue is the intentional class for shape/view/layout
         // bookkeeping that consumes issue capacity but no FP32 ALU resource.
@@ -4876,8 +4412,6 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         // folded into the flat DMA descriptor for SIMD.
         if (entry.first() == "simd.folded_flat_address")
           continue;
-        if (transposePricedViaWorkload && entry.first() == "layout.transpose")
-          continue;
         usedSaturatedComputeFallback |=
             usesSaturatedComputeFallback(modeProfile, entry.first());
         const StageOperationRate *rate =
@@ -4885,10 +4419,6 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         if (!rate || rate->throughput <= 0.0)
           hasUnprofiledExecution = true;
       }
-      if (resources->hasLegacyTransposeFallback)
-        cost.formulaEvidence += "+transpose:legacy_materialized_fallback";
-      if (resources->hasAbsorbedCubeDotTranspose)
-        cost.formulaEvidence += "+transpose:cube_dot_rhs_absorbed";
       if (hasUnprofiledExecution)
         cost.formulaEvidence += "+unprofiled_vector_execution";
       if (usedSaturatedComputeFallback)
@@ -4955,39 +4485,28 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence +=
             resources->scanCompletionCycles > 0.0
                 ? "+independent_scan_completion"
-            : !resources->scanFormulaCounts.empty() ? "+fitted_scan_dependency"
             : usesStraightLineHelper
                 ? "+straight_line_scan_structural_completion"
                 : "+prefix_scan_per_level_issue";
       }
       if (resources->rowwiseReductionGroupBody > 0.0)
         cost.formulaEvidence += "+bounded_ttir_row_extent_surface";
-      populateRecurrenceUniformLoadLatency(
-          executionStage, *resources, implementation,
-          executionStage.workload.scalarLoadCount > 0.0
-              ? simtUniformLoadCycles(executionStage.workload.scalarLoadCount,
-                                      profile.simt)
-              : 0.0);
-      cost.totalCycles = applySuperBlock(
-          executionStage, *resources, implementation, profile,
-          &cost.predicatedTailBodyCycles, &cost.formulaEvidence);
+      cost.totalCycles =
+          applySuperBlock(executionStage, *resources, implementation, profile,
+                          estimateStage(executionStage, profile,
+                                        implementation.mode, *resources));
       if (fitted.nativeSimdEnvelope)
         cost.formulaEvidence += "+native_simd_target_loop_completion";
       if (fitted.densityRange) {
         auto upper = *resources;
         (fitted.store ? upper.store : upper.load) +=
             fitted.densityRange->second - fitted.densityRange->first;
-        std::vector<double> upperTailBodies;
         const double high = applySuperBlock(
-            executionStage, upper, implementation, profile, &upperTailBodies);
+            executionStage, upper, implementation, profile,
+            estimateStage(executionStage, profile, implementation.mode, upper));
         cost.totalCycles = (cost.totalCycles + high) / 2;
-        for (size_t i = 0; i < upperTailBodies.size(); ++i)
-          cost.predicatedTailBodyCycles[i] =
-              (cost.predicatedTailBodyCycles[i] + upperTailBodies[i]) / 2;
         cost.formulaEvidence += "+stage_density_range_midpoint";
       }
-      if (!fitted.densityRange)
-        priceGridStrideTailBodies(executionStage, profile, modeProfile, cost);
       if (implementation.aivSubblocks > 1) {
         cost.cvPartitionIdealTotalCycles = cost.totalCycles;
         cost.cvPartitionPayloadEfficiency =
@@ -4998,12 +4517,13 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
               mapWorkload(stage, modeProfile, implementation.mode,
                           implementation.superblockFactor,
                           implementation.mode == StageMode::SIMT &&
-                              !implementation.localScope,
-                          std::nullopt, {}, &profile);
+                              !implementation.localScope);
           if (!fullResources)
             continue;
           const double unpartitionedTotal =
-              applySuperBlock(stage, *fullResources, implementation, profile);
+              applySuperBlock(stage, *fullResources, implementation, profile,
+                              estimateStage(stage, profile, implementation.mode,
+                                            *fullResources));
           cost.cvPartitionInefficiencyCorrectionCycles =
               (1.0 - cost.cvPartitionPayloadEfficiency) *
               std::max(0.0, unpartitionedTotal - cost.totalCycles);

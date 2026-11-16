@@ -1,9 +1,6 @@
 //===- StageRouteCostModel.cpp - Logical-stage route solver ---------------===//
 
 #include "AscendModel/RouteModel/StageRouteCostModel.h"
-#include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
-#include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
-#include "AscendModel/RouteModel/Models/StridedMemoryCostModel.h"
 #include "llvm/Support/MathExtras.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -15,7 +12,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -26,37 +22,6 @@
 using namespace mlir;
 using namespace mlir::ascend;
 
-bool KernelLaunchCost::isValid() const {
-  const std::array costs{firstDispatch,
-                         multiParentFirstDispatch,
-                         parentStartInterval,
-                         scalarPrologue,
-                         scalarEpilogue,
-                         taskResponse,
-                         parentBodyPressure,
-                         pipelinedParentBodyPressure,
-                         scalarStoreParentPressure,
-                         scalarStorePressureCap};
-  return !evidence.empty() && llvm::all_of(costs, [](double value) {
-    return std::isfinite(value) && value >= 0.0;
-  });
-}
-
-double KernelLaunchCost::dispatchStart(int64_t physicalProgramCount) const {
-  return physicalProgramCount > 1 ? multiParentFirstDispatch : firstDispatch;
-}
-
-double KernelLaunchCost::lastParentOffset(int64_t physicalProgramCount) const {
-  return static_cast<double>(std::max<int64_t>(0, physicalProgramCount - 1)) *
-         parentStartInterval;
-}
-
-double KernelLaunchCost::estimate(int64_t physicalProgramCount) const {
-  return dispatchStart(physicalProgramCount) +
-         lastParentOffset(physicalProgramCount) + scalarPrologue +
-         scalarEpilogue + taskResponse;
-}
-
 namespace {
 
 static constexpr double StageWorkload::*workloadScalarFields[] = {
@@ -66,9 +31,6 @@ static constexpr double StageWorkload::*workloadScalarFields[] = {
     &StageWorkload::loadOperations,
     &StageWorkload::storeOperations,
     &StageWorkload::loadWarpInstructions,
-    &StageWorkload::complementaryLoadBytesCredit,
-    &StageWorkload::complementaryLoadWarpServiceCredit,
-    &StageWorkload::inactiveRowLoadWarpServiceCredit,
     &StageWorkload::storeWarpInstructions,
     &StageWorkload::indirectLoadBytes,
     &StageWorkload::indirectStoreBytes,
@@ -106,12 +68,6 @@ template <typename Map> static void mergeCounts(Map &into, const Map &from) {
     into[key] += count;
 }
 
-static double mixedLocalScopeLoopMultiplicity(const LogicalStageCost &stage) {
-  return !stage.enclosingLoopStages.empty() && stage.iterationCount > 1
-             ? static_cast<double>(stage.iterationCount)
-             : 1.0;
-}
-
 static double mixedEquivalentStageCost(const LogicalStageCost &stage,
                                        const StageImplementationCost &selected,
                                        const ScopeHandoffCost &scopeHandoff) {
@@ -119,22 +75,18 @@ static double mixedEquivalentStageCost(const LogicalStageCost &stage,
       !selected.implementation.localScope || !stage.localSimtMaterializable)
     return selected.totalCycles;
   // All anchors owned by a Stage are merged into one compound scope before this
-  // candidate becomes legal. When the Stage sits inside an enclosing split
-  // loop, each iteration enters and exits the local SIMT scope.
-  const double loopMultiplicity = mixedLocalScopeLoopMultiplicity(stage);
-  const double boundaryData =
-      loopMultiplicity *
-      scopeHandoff.estimateScopeBoundaryData(
-          llvm::divideCeil(stage.scopeInputTensorBytes,
-                           selected.implementation.aivSubblocks),
-          llvm::divideCeil(stage.scopeOutputTensorBytes,
-                           selected.implementation.aivSubblocks),
-          selected.implementation.superblockFactor);
+  // candidate becomes legal.
+  const double boundaryData = scopeHandoff.estimateScopeBoundaryData(
+      llvm::divideCeil(stage.scopeInputTensorBytes,
+                       selected.implementation.aivSubblocks),
+      llvm::divideCeil(stage.scopeOutputTensorBytes,
+                       selected.implementation.aivSubblocks),
+      selected.implementation.superblockFactor);
   return selected.totalCycles + boundaryData +
          (selected.localScopeCompletionInclusive
               ? 0.0
-              : loopMultiplicity * scopeHandoff.fixedCyclesForAivSubblocks(
-                                       selected.implementation.aivSubblocks));
+              : scopeHandoff.fixedCyclesForAivSubblocks(
+                    selected.implementation.aivSubblocks));
 }
 
 static double mixedExecutionMultiplicity(const LogicalStageCost &stage,
@@ -163,13 +115,12 @@ static double mixedBodyStageCost(const LogicalStageCost &stage,
   double body = mixedBaseStageCost(stage, cost, factor);
   if (cost.implementation.mode == StageMode::SIMT &&
       cost.implementation.localScope && stage.localSimtMaterializable)
-    body += mixedLocalScopeLoopMultiplicity(stage) *
-            scopeHandoff.estimateScopeBoundaryData(
-                llvm::divideCeil(stage.scopeInputTensorBytes,
-                                 cost.implementation.aivSubblocks),
-                llvm::divideCeil(stage.scopeOutputTensorBytes,
-                                 cost.implementation.aivSubblocks),
-                factor);
+    body += scopeHandoff.estimateScopeBoundaryData(
+        llvm::divideCeil(stage.scopeInputTensorBytes,
+                         cost.implementation.aivSubblocks),
+        llvm::divideCeil(stage.scopeOutputTensorBytes,
+                         cost.implementation.aivSubblocks),
+        factor);
   return body;
 }
 
@@ -270,10 +221,8 @@ struct SingleReductionFacts {
 };
 
 static std::optional<SingleReductionFacts>
-singleReductionFacts(const LogicalStageCost &stage, bool requireSingleAdd,
-                     bool allowRepeated = false) {
-  if (stage.model != "rowwise_reduction" ||
-      (!allowRepeated && stage.iterationCount != 1) ||
+singleReductionFacts(const LogicalStageCost &stage, bool requireSingleAdd) {
+  if (stage.model != "rowwise_reduction" || stage.iterationCount != 1 ||
       stage.workload.reductionGeometryCounts.size() != 1)
     return std::nullopt;
   if (requireSingleAdd &&
@@ -301,21 +250,15 @@ hasUnsupportedStraightLineCompletion(const LogicalStageCost &stage) {
          (stage.features.hasLoop && !scheduleShell);
 }
 
-static double
-retargetRoute(StageRoutePlan &plan, double target,
-              std::optional<size_t> preservedStage = std::nullopt) {
+static double retargetRoute(StageRoutePlan &plan, double target) {
   target = std::max(0.0, target);
   const double original = plan.totalCycles;
   if (original > 0.0) {
     const double scale = target / original;
-    for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
-      if (i == preservedStage) {
-        target += plan.logicalStageCycles[i] * (1.0 - scale);
-        continue;
-      }
-      plan.logicalStageCycles[i] *= scale;
-      plan.scopeHandoffCycles[i] *= scale;
-    }
+    for (double &cycles : plan.logicalStageCycles)
+      cycles *= scale;
+    for (double &cycles : plan.scopeHandoffCycles)
+      cycles *= scale;
   }
   plan.totalCycles = target;
   return target - original;
@@ -342,11 +285,6 @@ struct MinmaxScanFacts {
   int64_t count = 0;
   int64_t sequences = 0;
   int64_t extent = 0;
-  int64_t stride = 0;
-  bool fp32 = false;
-  bool directContiguousMemory = true;
-  double contiguousLoads = 0.0;
-  double contiguousStores = 0.0;
 };
 
 static MinmaxScanFacts minmaxScanFacts(const StageCostTable &table) {
@@ -358,13 +296,6 @@ static MinmaxScanFacts minmaxScanFacts(const StageCostTable &table) {
                    !stage.features.hasIndirectMemory &&
                    !stage.features.hasLoopCarriedDataDependency &&
                    (!stage.features.hasLoop || scheduleShell);
-    if (stage.features.hasContiguousMemory) {
-      facts.contiguousLoads += stage.workload.loadOperations;
-      facts.contiguousStores += stage.workload.storeOperations;
-    } else if (stage.workload.loadOperations > 0.0 ||
-               stage.workload.storeOperations > 0.0) {
-      facts.directContiguousMemory = false;
-    }
     if (!stage.features.hasPrefixScan)
       continue;
     if (stage.model != "prefix_scan" || stage.iterationCount != 1 ||
@@ -386,8 +317,6 @@ static MinmaxScanFacts minmaxScanFacts(const StageCostTable &table) {
     facts.stageIndex = static_cast<size_t>(&stage - table.stages.data());
     facts.sequences = sequences;
     facts.extent = extent;
-    facts.stride = stride;
-    facts.fp32 = dataType == "f32";
   }
   facts.exact &= facts.count == 1;
   return facts;
@@ -406,24 +335,15 @@ findImplementationCost(const LogicalStageCost &stage,
   return nullptr;
 }
 
-static bool fittedScanOwnsCompletion(size_t stageIndex,
+static bool fittedScanOwnsCompletion(const MinmaxScanFacts &facts,
                                      const StageCostTable &table,
                                      const StageRoutePlan &plan) {
-  if (stageIndex >= plan.implementations.size())
+  if (!facts.exact || facts.stageIndex >= plan.implementations.size())
     return false;
-  const LogicalStageCost &stage = table.stages[stageIndex];
-  const auto *selected =
-      findImplementationCost(stage, plan.implementations[stageIndex]);
-  if (!selected || selected->resources.scanCompletionCycles <= 0.0)
-    return false;
-  // A partial fit still needs the kernel helper for the uncovered scans.
-  const auto sumCount = [](double count, const auto &entry) {
-    return count + entry.second;
-  };
-  const auto &fitted = selected->resources.scanFormulaCounts;
-  const auto &scans = stage.workload.prefixScanCounts;
-  return std::accumulate(fitted.begin(), fitted.end(), 0.0, sumCount) >=
-         std::accumulate(scans.begin(), scans.end(), 0.0, sumCount);
+  const auto *selected = findImplementationCost(
+      table.stages[facts.stageIndex], plan.implementations[facts.stageIndex]);
+  // A fitted scan already owns its full completion cost.
+  return selected && selected->resources.scanCompletionCycles > 0.0;
 }
 
 /// AutoBlockify V1 is a route-conditional execution schedule.
@@ -738,26 +658,6 @@ bool StageMemoryAccess::isFlatContiguous() const {
          layout == LayoutClass::ContiguousWide;
 }
 
-bool StageMemoryAccess::isRuntimeRowContiguous() const {
-  if (effectiveRank() < 2 || hasStaticLayout() || shape.empty() ||
-      strides.size() != shape.size() || elementBits <= 0 ||
-      elementBits % 8 != 0)
-    return false;
-  const int64_t elemBytes = elementBits / 8;
-  bool foundUnitRow = false;
-  for (size_t axis = 0; axis < shape.size(); ++axis) {
-    if (shape[axis] <= 0)
-      return false;
-    if (shape[axis] > 1 && strides[axis]) {
-      if (*strides[axis] <= 0)
-        return false;
-      if (*strides[axis] == 1 && shape[axis] * elemBytes >= 32)
-        foundUnitRow = true;
-    }
-  }
-  return foundUnitRow;
-}
-
 bool StageMemoryAccess::isValid() const {
   if (elementBits <= 0 || !std::isfinite(count) || count < 0.0 ||
       !std::isfinite(activeElementRatio) || activeElementRatio < 0.0 ||
@@ -825,8 +725,6 @@ llvm::json::Object StageMemoryAccess::toJSON() const {
       {"store", store},
       {"masked", masked},
       {"address_depends_on_loaded_index", addressDependsOnLoadedIndex},
-      {"address_varies_across_loop", addressVariesAcrossLoop},
-      {"address_depends_on_loop_carried_data", addressDependsOnLoopCarriedData},
       {"address_has_non_affine_tensor_computation",
        addressHasNonAffineTensorComputation},
       {"address_has_tensor_control_flow_selection",
@@ -932,9 +830,6 @@ llvm::json::Object AddressPatternSummary::toJSON() const {
 }
 
 void StageWorkload::recomputeIssueElements() {
-  // Route-independent logical element count summary; mode-specific issue
-  // instruction counts (including legacy fallback weights or absorbed
-  // transposes) are computed later during stage cost mapping.
   double elements = scalarOperations + scalarLoadCount + scalarStoreCount;
   for (const auto &[size, count] : predicateCounts)
     elements += static_cast<double>(size) * count;
@@ -963,7 +858,6 @@ void StageWorkload::scale(double factor) {
   }
   scaleCounts(indirectLoadCounts, factor);
   scaleCounts(segmentedIndirectLoadCounts, factor);
-  scaleCounts(transposedSegmentedIndirectLoadCounts, factor);
   scaleCounts(indirectStoreCounts, factor);
   scaleCounts(segmentedIndirectStoreCounts, factor);
   scaleCounts(continuousLoadCounts, factor);
@@ -986,8 +880,6 @@ void StageWorkload::scale(double factor) {
     tensor.logicalElements *= factor;
     tensor.segmentCount *= factor;
   }
-  for (TransposeWorkload &transpose : transposeWorkloads)
-    transpose.count *= factor;
   recomputeIssueElements();
 }
 
@@ -1000,8 +892,6 @@ void StageWorkload::merge(StageWorkload from) {
   llvm::append_range(atomicWorkloads, std::move(from.atomicWorkloads));
   mergeCounts(indirectLoadCounts, from.indirectLoadCounts);
   mergeCounts(segmentedIndirectLoadCounts, from.segmentedIndirectLoadCounts);
-  mergeCounts(transposedSegmentedIndirectLoadCounts,
-              from.transposedSegmentedIndirectLoadCounts);
   mergeCounts(indirectStoreCounts, from.indirectStoreCounts);
   mergeCounts(segmentedIndirectStoreCounts, from.segmentedIndirectStoreCounts);
   mergeCounts(continuousLoadCounts, from.continuousLoadCounts);
@@ -1054,25 +944,11 @@ void StageWorkload::merge(StageWorkload from) {
     destination->logicalElements += source.logicalElements;
     destination->segmentCount += source.segmentCount;
   }
-  for (TransposeWorkload &source : from.transposeWorkloads) {
-    auto destination =
-        llvm::find_if(transposeWorkloads, [&](const TransposeWorkload &item) {
-          return item.canMergeWith(source);
-        });
-    if (destination == transposeWorkloads.end()) {
-      transposeWorkloads.push_back(std::move(source));
-      continue;
-    }
-    destination->count += source.count;
-  }
   recomputeIssueElements();
 }
 
 bool StageWorkload::isFiniteAndNonNegative() const {
-  const double values[] = {complementaryLoadBytesCredit,
-                           complementaryLoadWarpServiceCredit,
-                           inactiveRowLoadWarpServiceCredit,
-                           scalarOperations,
+  const double values[] = {scalarOperations,
                            loadBytes,
                            storeBytes,
                            loadOperations,
@@ -1107,9 +983,6 @@ bool StageWorkload::isFiniteAndNonNegative() const {
   if (!std::all_of(
           std::begin(values), std::end(values),
           [](double value) { return std::isfinite(value) && value >= 0.0; }) ||
-      complementaryLoadBytesCredit > loadBytes + 1.0e-8 ||
-      complementaryLoadWarpServiceCredit + inactiveRowLoadWarpServiceCredit >
-          loadWarpInstructions + 1.0e-8 ||
       indirectLoadBytes > loadBytes || indirectStoreBytes > storeBytes ||
       indirectLoadTransactions > loadWarpInstructions ||
       indirectStoreTransactions > storeWarpInstructions ||
@@ -1180,17 +1053,11 @@ bool StageWorkload::isFiniteAndNonNegative() const {
       llvm::all_of(atomicWorkloads, [](const AtomicWorkload &atomic) {
         return atomic.isFiniteAndNonNegative();
       });
-  const bool validTransposeWorkloads =
-      llvm::all_of(transposeWorkloads, [](const TransposeWorkload &transpose) {
-        return transpose.isValid();
-      });
   return validAccesses && validDotPaths && validDotShapes &&
          validTensorOperations && validAtomicWorkloads &&
-         validTransposeWorkloads && validCounts(predicateCounts) &&
-         validCounts(dotFlopCounts) && validPrefixScans &&
-         validMemoryCounts(indirectLoadCounts) &&
+         validCounts(predicateCounts) && validCounts(dotFlopCounts) &&
+         validPrefixScans && validMemoryCounts(indirectLoadCounts) &&
          validSegmentedIndirect(segmentedIndirectLoadCounts) &&
-         validSegmentedIndirect(transposedSegmentedIndirectLoadCounts) &&
          validMemoryCounts(indirectStoreCounts) &&
          validSegmentedIndirect(segmentedIndirectStoreCounts) &&
          validNamedCounts(reductionCombineClassCounts) &&
@@ -1312,15 +1179,8 @@ llvm::json::Object StageWorkload::toJSON() const {
   result["operation_instances_per_iteration"] = std::move(instances);
   result["tensor_operation_workloads"] =
       objectsToJSON(tensorOperationWorkloads);
-  result["transpose_workloads"] = objectsToJSON(transposeWorkloads);
   result["scalar_operations_per_iteration"] = scalarOperations;
   result["load_bytes_per_iteration"] = loadBytes;
-  result["complementary_load_bytes_credit_per_iteration"] =
-      complementaryLoadBytesCredit;
-  result["complementary_load_warp_service_credit_per_iteration"] =
-      complementaryLoadWarpServiceCredit;
-  result["inactive_row_load_warp_service_credit_per_iteration"] =
-      inactiveRowLoadWarpServiceCredit;
   result["store_bytes_per_iteration"] = storeBytes;
   result["load_operations_per_iteration"] = loadOperations;
   result["store_operations_per_iteration"] = storeOperations;
@@ -1368,8 +1228,6 @@ llvm::json::Object StageWorkload::toJSON() const {
       memoryShapesToJSON(indirectLoadCounts, "warp_instructions_per_operation");
   result["segmented_indirect_load_shapes"] =
       segmentedMemoryShapesToJSON(segmentedIndirectLoadCounts);
-  result["transposed_segmented_indirect_load_shapes"] =
-      segmentedMemoryShapesToJSON(transposedSegmentedIndirectLoadCounts);
   result["indirect_store_shapes"] =
       memoryShapesToJSON(indirectStoreCounts, "segments_per_operation");
   result["segmented_indirect_store_shapes"] =
@@ -1506,17 +1364,13 @@ llvm::json::Object StageModelFeatures::toJSON() const {
   return result;
 }
 
-std::array<std::pair<llvm::StringRef, double>, 62>
+std::array<std::pair<llvm::StringRef, double>, 56>
 StageResourceCycles::keyedValues() const {
   return {
       {{"setup", setup},
        {"scalar_per_iteration", scalar},
        {"load_per_iteration", load},
        {"store_per_iteration", store},
-       {"generic_gm_load_warp_instructions_per_iteration",
-        genericGmLoadWarpInstructions},
-       {"uniform_scalar_load_per_iteration", uniformScalarLoad},
-       {"uniform_scalar_store_per_iteration", uniformScalarStore},
        {"shared_local_load_per_iteration", sharedLocalLoad},
        {"shared_local_store_per_iteration", sharedLocalStore},
        {"private_stack_load_per_iteration", privateStackLoad},
@@ -1534,11 +1388,9 @@ StageResourceCycles::keyedValues() const {
        {"single_physical_program_atomic_per_iteration",
         singlePhysicalProgramAtomic},
        {"compute_per_iteration", compute},
-       {"t_transpose_per_iteration", transpose},
        {"operation_completion_per_iteration", operationCompletion},
        {"predicate_per_iteration", predicate},
        {"reduction_per_iteration", reduction},
-       {"fitted_reduction_latency_per_iteration", fittedReductionLatency},
        {"scalarized_multi_result_reduction_per_iteration",
         scalarizedMultiResultReduction},
        {"sort_per_iteration", sort},
@@ -1549,8 +1401,6 @@ StageResourceCycles::keyedValues() const {
        {"multi_result_reduction_group_body_per_iteration",
         multiResultReductionGroupBody},
        {"shuffle_per_iteration", shuffle},
-       {"rowwise_shuffle_service_per_iteration", rowwiseShuffleService},
-       {"rowwise_shuffle_dependency_per_iteration", rowwiseShuffleDependency},
        {"scan_shuffle_per_iteration", scanShuffle},
        {"dot_per_iteration", dot},
        {"dot_operand_group_included_in_dot", dotOperandGroup},
@@ -1578,21 +1428,22 @@ StageResourceCycles::keyedValues() const {
        {"continuous_load_group_per_iteration", continuousLoadGroup},
        {"continuous_store_group_per_iteration", continuousStoreGroup},
        {"indirect_load_group_per_iteration", indirectLoadGroup},
-       {"grid_stride_indirect_load_per_program_per_iteration",
-        gridStrideIndirectLoadPerProgram},
        {"indirect_load_group_startup_system_cycles", indirectLoadGroupStartup},
        {"grid_stride_startup_system_cycles", gridStrideStartup},
        {"store_layout_service_per_iteration", storeLayoutService},
-       {"contiguous_memory_total_cycles", contiguousMemoryTotal},
-       {"strided_memory_total_cycles", stridedMemoryTotal},
+       {"strided_short_load_completion_per_iteration",
+        stridedShortLoadCompletion},
+       {"strided_short_store_completion_per_iteration",
+        stridedShortStoreCompletion},
+       {"swide_load_completion_per_iteration", swideLoadCompletion},
+       {"swide_store_completion_per_iteration", swideStoreCompletion},
        {"critical_path_per_iteration", criticalPath}}};
 }
 
 bool StageResourceCycles::isFiniteAndNonNegative() const {
-  return gridStrideIndirectLoadPerProgram <= indirectLoadGroup &&
-         llvm::all_of(keyedValues(), [](const auto &entry) {
-           return std::isfinite(entry.second) && entry.second >= 0.0;
-         });
+  return llvm::all_of(keyedValues(), [](const auto &entry) {
+    return std::isfinite(entry.second) && entry.second >= 0.0;
+  });
 }
 
 llvm::json::Object StageResourceCycles::toJSON() const {
@@ -1656,10 +1507,6 @@ bool StageImplementationCost::isValid() const {
          std::isfinite(cvPartitionInefficiencyCorrectionCycles) &&
          cvPartitionInefficiencyCorrectionCycles >= 0.0 &&
          resources.isFiniteAndNonNegative() &&
-         llvm::all_of(predicatedTailBodyCycles,
-                      [](double cycles) {
-                        return std::isfinite(cycles) && cycles >= 0.0;
-                      }) &&
          (!perAivWorkload || perAivWorkload->isFiniteAndNonNegative());
 }
 
@@ -1982,6 +1829,8 @@ void StageRouteDiagnostics::appendTo(llvm::json::Object &result) const {
       "simd_multi_result_prefix_scan_completion_applied",
       "simt_pairwise_selection_network_completion_applied",
       "simd_large_sequence_minmax_scan_completion_applied",
+      "simd_rank2_strided_direct_load_completion_applied",
+      "simt_rank2_strided_direct_load_completion_applied",
       "rank2_interleaved_prefix_scan_completion_applied",
       "simt_static_loop_direct_memory_completion_applied",
       "simt_multi_sequence_minmax_scan_completion_applied",
@@ -1999,43 +1848,23 @@ void StageRouteDiagnostics::appendTo(llvm::json::Object &result) const {
                entry.second);
 }
 
-// Keep the runtime schedule and both scores used by backend F reselection.
-static llvm::json::Object routeSummary(const StageRoutePlan &plan) {
-  llvm::json::Object result;
-  result["candidate"] = stringifyStageKernelRoute(plan.candidate);
-  result["legal"] = plan.legal;
-  result["diagnostic_cost_available"] = plan.diagnosticCostAvailable;
-  if (!plan.ineligibilityReason.empty())
-    result["ineligibility_reason"] = plan.ineligibilityReason;
-  result["total_system_cycles"] = plan.totalCycles;
-  result["route_superblock_factor"] = plan.routeSuperblockFactor;
-  result["runtime_physical_program_count"] = plan.runtimePhysicalProgramCount;
-  result["runtime_scheduling_slot_count"] = plan.runtimeSchedulingSlotCount;
-  result["runtime_logical_programs_per_scheduling_slot"] =
-      plan.runtimeLogicalProgramsPerSchedulingSlot;
-  result["runtime_full_group_count"] = plan.runtimeFullGroupCount;
-  result["runtime_tail_program_count"] = plan.runtimeTailProgramCount;
-  result["runtime_loop_iteration_count"] = plan.runtimeLoopIterationCount;
-  if (plan.routeDiagnostics.values.count("complete_kernel_system_cycles"))
-    result["complete_kernel_system_cycles"] =
-        plan.diagnostic<double>("complete_kernel_system_cycles");
-  return result;
-}
-
 llvm::json::Object StageRoutePlan::toJSON() const {
-  auto result = routeSummary(*this);
+  llvm::json::Object result;
+  result["candidate"] = stringifyStageKernelRoute(candidate);
+  result["legal"] = legal;
+  result["diagnostic_cost_available"] = diagnosticCostAvailable;
+  if (!ineligibilityReason.empty())
+    result["ineligibility_reason"] = ineligibilityReason;
+  result["total_system_cycles"] = totalCycles;
+  result["route_superblock_factor"] = routeSuperblockFactor;
+  result["runtime_physical_program_count"] = runtimePhysicalProgramCount;
+  result["runtime_scheduling_slot_count"] = runtimeSchedulingSlotCount;
+  result["runtime_logical_programs_per_scheduling_slot"] =
+      runtimeLogicalProgramsPerSchedulingSlot;
+  result["runtime_full_group_count"] = runtimeFullGroupCount;
+  result["runtime_tail_program_count"] = runtimeTailProgramCount;
+  result["runtime_loop_iteration_count"] = runtimeLoopIterationCount;
   routeDiagnostics.appendTo(result);
-  if (!parentClassCosts.empty()) {
-    llvm::json::Array classes;
-    for (const StageParentClassCost &parent : parentClassCosts) {
-      classes.push_back(llvm::json::Object{
-          {"parent_count", parent.parentCount},
-          {"logical_programs_per_parent", parent.logicalPrograms},
-          {"last_dispatch_ordinal", parent.lastDispatchOrdinal},
-          {"body_system_cycles", parent.bodySystemCycles}});
-    }
-    result["parent_class_costs"] = std::move(classes);
-  }
   result["runtime_schedule_formula"] =
       "Q=ceil(P/C); full_groups=floor(Q/F); tail=Q%F; "
       "pure_simt_iters=ceil(Q/F); mixed_local_iters=full_groups+tail";
@@ -2166,19 +1995,13 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   result["operation_ownership_complete"] = operationOwnershipComplete;
   result["modeled_operation_count"] = modeledOperationCount;
   result["profile_version"] = profileVersion;
-  llvm::json::Object simtFactors;
-  for (const auto &[factor, plan] : allSimtFactorPlans)
-    simtFactors[std::to_string(factor)] =
-        includeDiagnosticImplementations ? plan.toJSON() : routeSummary(plan);
-  result["all_simt_factor_routes"] = std::move(simtFactors);
-  if (!includeDiagnosticImplementations)
-    return result;
   llvm::json::Array stageArray;
   for (const LogicalStageCost &stage : stages)
     stageArray.push_back(stage.toJSON(includeDiagnosticImplementations));
   result["logical_stages"] = std::move(stageArray);
   result["scope_handoff_cost"] = scopeHandoff.toJSON();
-  result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
+  if (includeDiagnosticImplementations)
+    result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
   llvm::json::Array dependencyArray;
   for (const StageDependency &dependency : dependencies)
     dependencyArray.push_back(dependency.toJSON());
@@ -2188,10 +2011,10 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   routes["all_simt_only"] = allSimt.toJSON();
   routes["mixed_simd_simt"] = mixed.toJSON();
   result["routes"] = std::move(routes);
-  llvm::json::Array mixedFactors;
-  for (const StageRoutePlan &plan : mixedFactorPlans)
-    mixedFactors.push_back(plan.toJSON());
-  result["mixed_factor_routes"] = std::move(mixedFactors);
+  llvm::json::Object simtFactors;
+  for (const auto &[factor, plan] : allSimtFactorPlans)
+    simtFactors[std::to_string(factor)] = plan.toJSON();
+  result["all_simt_factor_routes"] = std::move(simtFactors);
   return result;
 }
 
@@ -2345,38 +2168,6 @@ static void rescaleStage(StageRoutePlan &plan, size_t index, double scale) {
 static double sumStages(const StageRoutePlan &plan, size_t begin, size_t end) {
   return std::accumulate(plan.logicalStageCycles.begin() + begin,
                          plan.logicalStageCycles.begin() + end, 0.0);
-}
-
-/// Estimate the bytes touched by one Stage iteration from its affine access
-/// geometry. Logical tensor bytes overcount overlapping rows, for example a
-/// 256-wide tile with a 150-element row stride.
-static double workingSetBytesPerIteration(const StageWorkload &workload) {
-  double bytes = 0.0;
-  for (const StageMemoryAccess &access : workload.memoryAccesses) {
-    const int64_t rows = access.rowCount();
-    const int64_t rowBytes = access.rowBytes();
-    if (rows <= 0 || rowBytes <= 0 || access.elementBits <= 0 ||
-        access.elementBits % 8 != 0 || !std::isfinite(access.count) ||
-        access.count < 0.0)
-      return workload.loadBytes + workload.storeBytes;
-
-    const int64_t elementBytes = access.elementBits / 8;
-    const double activeRatio =
-        access.masked ? std::clamp(access.activeElementRatio, 0.0, 1.0) : 1.0;
-    const int64_t activeElements = static_cast<int64_t>(
-        std::ceil(static_cast<double>(rowBytes / elementBytes) * activeRatio));
-    const int64_t activeRowBytes = activeElements * elementBytes;
-    if (activeRowBytes == 0)
-      continue;
-
-    const int64_t strideBytes = std::abs(access.rowStrideBytes());
-    const int64_t additionalRowBytes = std::min(strideBytes, activeRowBytes);
-    const double accessBytes =
-        static_cast<double>(activeRowBytes) +
-        static_cast<double>(rows - 1) * additionalRowBytes;
-    bytes += access.count * accessBytes;
-  }
-  return bytes > 0.0 ? bytes : workload.loadBytes + workload.storeBytes;
 }
 
 /// Apply a bounded whole-SIMD completion curve after runtime replay.
@@ -2747,737 +2538,10 @@ static void applySingleResultReductionCompletion(
   plan.diagnostic<std::string>(base + "evidence") = fit.evidence;
 }
 
-// The SIMD grid-stride scan curve measures a complete load/scan/store trip.
-static bool simdScanOwnsDirectMemoryStage(const StageCostTable &table,
-                                          const StageRoutePlan &plan,
-                                          size_t index) {
-  const LogicalStageCost &memory = table.stages[index];
-  const bool isStore = memory.model == "continuous_tile_store";
-  if (!memory.features.insideGridStrideLoopBody ||
-      (!isStore && memory.model != "continuous_tile_memory"))
-    return false;
-  if (isStore ? index < 2 : table.stages.size() - index < 3)
-    return false;
-
-  const size_t scanIndex = isStore ? index - 1 : index + 1;
-  const LogicalStageCost &load = table.stages[scanIndex - 1];
-  const LogicalStageCost &scan = table.stages[scanIndex];
-  const LogicalStageCost &store = table.stages[scanIndex + 1];
-  if (scan.model != "prefix_scan" || !scan.features.insideGridStrideLoopBody ||
-      scan.enclosingLoopStages.empty() ||
-      scan.workload.prefixScanCounts.size() != 1 ||
-      plan.implementations[scanIndex].mode != StageMode::SIMD)
-    return false;
-  const auto *scanCost =
-      findImplementationCost(scan, plan.implementations[scanIndex]);
-  if (!scanCost || scanCost->resources.gridStridePrefixScanBody <= 0.0)
-    return false;
-
-  const auto &[geometry, count] = *scan.workload.prefixScanCounts.begin();
-  const auto &shape = std::get<10>(geometry);
-  if (count != 1.0 || shape.size() != 1 || std::get<3>(geometry) != 1 ||
-      std::get<6>(geometry) != "i32" ||
-      std::get<11>(geometry) != "arith.addi" || !std::get<12>(geometry))
-    return false;
-
-  const auto matchesMemory = [&](size_t memoryIndex, bool storeAccess) {
-    const auto &stage = table.stages[memoryIndex];
-    const auto &work = stage.workload;
-    // Only the transfer and its folded addressing are covered by the curve.
-    if (stage.model != (storeAccess ? "continuous_tile_store"
-                                    : "continuous_tile_memory") ||
-        !stage.features.insideGridStrideLoopBody ||
-        stage.enclosingLoopStages != scan.enclosingLoopStages ||
-        stage.iterationCount != scan.iterationCount ||
-        plan.implementations[memoryIndex].mode != StageMode::SIMD ||
-        work.memoryAccesses.size() != 1 ||
-        !llvm::all_of(work.operationCounts, [](const auto &op) {
-          return op.getKey() == "simd.folded_flat_address";
-        }))
-      return false;
-    const auto &access = work.memoryAccesses.front();
-    return access.count == 1.0 && access.store == storeAccess &&
-           !access.masked && !access.addressDependsOnLoadedIndex &&
-           access.elementBits == 32 && access.shape == shape &&
-           access.isFlatContiguous();
-  };
-  if (!matchesMemory(scanIndex - 1, false) ||
-      !matchesMemory(scanIndex + 1, true))
-    return false;
-
-  const int64_t tensorBytes = load.workload.memoryAccesses.front().rowBytes();
-  const auto hasDataEdge = [&](const LogicalStageCost &source,
-                               const LogicalStageCost &target) {
-    return llvm::any_of(table.dependencies, [&](const StageDependency &edge) {
-      return edge.kind == StageDependencyKind::IntraIterationData &&
-             edge.loopStage == scan.enclosingLoopStages.back() &&
-             edge.sourceStage == source.id && edge.targetStage == target.id &&
-             edge.carriedValueBytes == tensorBytes;
-    });
-  };
-  return tensorBytes > 0 && hasDataEdge(load, scan) && hasDataEdge(scan, store);
-}
-
-/// Remove dispatch setup, zero-compute address-only stages, and pre-load
-/// predicate/mask preparation stages whose cost is already subsumed by
-/// ContiguousMemoryCostModel.
-static void
-deductOverlappingContiguousSetupStages(StageRoutePlan &plan,
-                                       const StageCostTable &costTable,
-                                       double contigTotalCycles) {
-  bool seenGlobalMemoryStage = false;
-  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-    const LogicalStageCost &st = costTable.stages[idx];
-    const StageImplementationCost *sel =
-        findImplementationCost(st, plan.implementations[idx]);
-    if (!sel)
-      continue;
-    const bool isMemoryStage =
-        sel->resources.contiguousMemoryClaimed || st.workload.loadBytes > 0.0 ||
-        st.workload.storeBytes > 0.0 || sel->resources.load > 1.0e-12 ||
-        sel->resources.store > 1.0e-12;
-    if (plan.logicalStageCycles[idx] <= 1.0e-12) {
-      if (isMemoryStage)
-        seenGlobalMemoryStage = true;
-      continue;
-    }
-    if (st.model == "auto_blockify_dispatch" && sel->resources.setup > 0.0 &&
-        sel->resources.compute <= 20.0 && sel->resources.load <= 1.0e-12 &&
-        sel->resources.store <= 1.0e-12) {
-      const double deduct =
-          std::min(plan.logicalStageCycles[idx],
-                   sel->resources.setup + sel->resources.issue);
-      plan.logicalStageCycles[idx] =
-          std::max(0.0, plan.logicalStageCycles[idx] - deduct);
-      plan.totalCycles = std::max(0.0, plan.totalCycles - deduct);
-    } else if (st.model == "auto_blockify_loop" &&
-               plan.logicalStageCycles[idx] <= 10.0 &&
-               sel->resources.load <= 1.0e-12 &&
-               sel->resources.store <= 1.0e-12) {
-      const double deduct = plan.logicalStageCycles[idx];
-      plan.logicalStageCycles[idx] = 0.0;
-      plan.totalCycles = std::max(0.0, plan.totalCycles - deduct);
-    } else if ((st.model == "vector_issue" || st.model == "index_generation" ||
-                (!seenGlobalMemoryStage && st.model == "predicate_mask")) &&
-               !st.features.hasLoop && !st.features.hasDot &&
-               !st.features.hasReduction && !st.features.hasPrefixScan &&
-               !st.features.hasAtomicMemory && !st.features.hasIndirectMemory &&
-               (sel->resources.compute <= 1.0e-12 ||
-                (!seenGlobalMemoryStage &&
-                 (sel->resources.compute <= 200.0 ||
-                  (sel->resources.predicate > 1.0e-12 &&
-                   plan.logicalStageCycles[idx] <= contigTotalCycles)))) &&
-               (sel->resources.predicate <= 1.0e-12 ||
-                !seenGlobalMemoryStage) &&
-               sel->resources.reduction <= 1.0e-12 &&
-               sel->resources.shuffle <= 1.0e-12 &&
-               sel->resources.dot <= 1.0e-12 &&
-               sel->resources.scanCompletionCycles <= 1.0e-12 &&
-               sel->resources.load <= 1.0e-12 &&
-               sel->resources.store <= 1.0e-12) {
-      const double deduct = plan.logicalStageCycles[idx];
-      plan.logicalStageCycles[idx] = 0.0;
-      plan.totalCycles = std::max(0.0, plan.totalCycles - deduct);
-    }
-    if (isMemoryStage)
-      seenGlobalMemoryStage = true;
-  }
-}
-
-/// Apply route-level contiguous memory pricing: exact wave/tail HBM roofline
-/// for looped contiguous stages, cross-stage run coalescing for straight-line
-/// contiguous stages in the same execution domain, and setup deduplication.
-static void applyContiguousMemorySchedule(StageRoutePlan &plan,
-                                          const StageCostTable &costTable,
-                                          int64_t logicalPrograms,
-                                          int64_t schedulingSlots) {
-  if (!costTable.contiguousMemoryParameters)
-    return;
-
-  const auto &cParams = *costTable.contiguousMemoryParameters;
-  const int64_t gLogical = std::max<int64_t>(1, logicalPrograms);
-  const int64_t pCores = std::max<int64_t>(1, schedulingSlots);
-  const int64_t baseWarps = std::max<int64_t>(1, costTable.baseSimtWarpCount);
-
-  double kernelWsBytes = 0.0;
-  for (const LogicalStageCost &st : costTable.stages) {
-    kernelWsBytes +=
-        (st.workload.loadBytes + st.workload.storeBytes) *
-        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
-        static_cast<double>(gLogical);
-  }
-  const int64_t kernelWsInt =
-      static_cast<int64_t>(std::min(1e15, kernelWsBytes));
-
-  int64_t contigRuns = 0;
-  double contigTotalCycles = 0.0;
-  bool anyColdRun = false;
-
-  // 1) Looped contiguous stages: exact wave-by-wave (fullWaves + tailWave)
-  //    HBM roofline and kernel-wide L2 residency.
-  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-    const LogicalStageCost &st = costTable.stages[idx];
-    const StageImplementationCost *sel =
-        findImplementationCost(st, plan.implementations[idx]);
-    if (!sel || !sel->resources.contiguousMemoryClaimed ||
-        sel->contiguousOps.empty())
-      continue;
-    if (!(st.features.hasLoop && st.iterationCount > 1))
-      continue;
-    if (plan.logicalStageCycles[idx] <= 1.0e-12)
-      continue;
-
-    const StageImplementation &impl = plan.implementations[idx];
-    const int64_t stFactor = (impl.mode == StageMode::SIMT)
-                                 ? std::max<int64_t>(1, impl.superblockFactor)
-                                 : 1;
-    const bool isCold = ContiguousMemoryCostModel::inferIsCold(kernelWsInt);
-    anyColdRun = anyColdRun || isCold;
-    auto eval = ContiguousMemoryCostModel::evaluateStageOps(
-        cParams, impl.mode, sel->contiguousOps, gLogical, pCores, baseWarps,
-        stFactor, st.iterationCount, /*isLoop=*/true, st.features.hasReduction,
-        isCold, /*productionAutoBlockify=*/true);
-
-    const double oldStage = plan.logicalStageCycles[idx];
-    const double handoff = plan.scopeHandoffCycles[idx];
-    const double reps = static_cast<double>(
-        std::max<int64_t>(1, plan.runtimeStages[idx].loopIterationCount));
-    const double fullBody =
-        std::max(0.0, sel->totalCycles - sel->resources.setup);
-    double newStage = 0.0;
-    if (st.model != "rowwise_reduction" && st.model != "prefix_scan" &&
-        !st.features.hasDot) {
-      // totalCycles for contiguous stages already takes max(contiguous,
-      // non-contiguous compute); preserve fullBody when compute dominates.
-      const double nonContigWave =
-          (fullBody > sel->contiguousMemoryStageCycles + 1.0e-6) ? fullBody
-                                                                 : 0.0;
-      newStage = handoff + std::max(eval.totalCycles, reps * nonContigWave);
-    } else {
-      const double nonContigWave =
-          std::max(0.0, fullBody - sel->contiguousMemoryStageCycles);
-      newStage = handoff + eval.totalCycles + reps * nonContigWave;
-    }
-    plan.logicalStageCycles[idx] = newStage;
-    plan.totalCycles = std::max(0.0, plan.totalCycles - oldStage + newStage);
-    ++contigRuns;
-    contigTotalCycles += eval.totalCycles;
-  }
-
-  // 2) Straight-line contiguous runs: coalesce adjacent straight-line
-  //    contiguous stages in the same execution domain so multi-load,
-  //    same-ptr store, load+store overlap, and joint RW roofline match
-  //    Layer 2 + Layer 4 + Layer 6 without per-stage startup duplication.
-  const bool hasMixedModeAutoBlockify = [&]() {
-    bool sawSimd = false, sawSimt = false;
-    for (size_t i = 0; i < costTable.stages.size(); ++i) {
-      if (costTable.stages[i].features.insideAutoBlockifyV1Loop &&
-          plan.logicalStageCycles[i] > 1.0e-12) {
-        if (plan.implementations[i].mode == StageMode::SIMD)
-          sawSimd = true;
-        else
-          sawSimt = true;
-      }
-    }
-    return sawSimd && sawSimt;
-  }();
-
-  llvm::SmallVector<size_t, 16> runIndices;
-  auto isTransparentBridge = [&](size_t idx) {
-    const LogicalStageCost &st = costTable.stages[idx];
-    const StageImplementationCost *sel =
-        findImplementationCost(st, plan.implementations[idx]);
-    if (!sel || sel->resources.contiguousMemoryClaimed)
-      return false;
-    if (!runIndices.empty() && plan.implementations[idx].mode !=
-                                   plan.implementations[runIndices.back()].mode)
-      return false;
-    if (st.features.hasLoop || st.features.hasDot || st.features.hasReduction ||
-        st.features.hasPrefixScan || st.features.hasAtomicMemory ||
-        st.features.hasIndirectMemory || st.features.synchronizationCount > 0)
-      return false;
-    return st.model == "vector_issue" || st.model == "index_generation" ||
-           st.model == "predicate_mask" || st.model == "scalar_issue" ||
-           st.model == "auto_blockify_dispatch";
-  };
-
-  const bool hasSpecializedNonContigStage =
-      llvm::any_of(costTable.stages, [](const LogicalStageCost &st) {
-        return st.features.hasIndirectMemory || st.features.hasDot ||
-               st.features.hasPrefixScan || st.features.hasAtomicMemory ||
-               (st.model == "rowwise_reduction" && !st.features.hasLoop);
-      });
-
-  auto isStraightLineContig = [&](size_t idx) {
-    const LogicalStageCost &st = costTable.stages[idx];
-    const StageImplementationCost *sel =
-        findImplementationCost(st, plan.implementations[idx]);
-    return sel && sel->resources.contiguousMemoryClaimed &&
-           !sel->contiguousOps.empty() && st.iterationCount == 1 &&
-           plan.logicalStageCycles[idx] > 1.0e-12;
-  };
-
-  auto flushStraightLineRun = [&]() {
-    if (runIndices.empty())
-      return;
-    const size_t firstIdx = runIndices.front();
-    const LogicalStageCost &firstStage = costTable.stages[firstIdx];
-    const StageImplementation &impl = plan.implementations[firstIdx];
-    const int64_t stFactor = (impl.mode == StageMode::SIMT)
-                                 ? std::max<int64_t>(1, impl.superblockFactor)
-                                 : 1;
-    const int64_t reps =
-        std::max<int64_t>(1, plan.runtimeStages[firstIdx].loopIterationCount);
-
-    llvm::SmallVector<ContiguousOpDesc, 16> runOps;
-    double oldTotal = 0.0;
-    double keptNonContigTotal = 0.0;
-    for (size_t idx : runIndices) {
-      const StageImplementationCost *sel = findImplementationCost(
-          costTable.stages[idx], plan.implementations[idx]);
-      for (const auto &op : sel->contiguousOps)
-        runOps.push_back(op);
-      const double oldStage = plan.logicalStageCycles[idx];
-      const double handoff = plan.scopeHandoffCycles[idx];
-      const double stReps = static_cast<double>(
-          std::max<int64_t>(1, plan.runtimeStages[idx].loopIterationCount));
-      const double nonContig =
-          std::max(0.0, oldStage - handoff - sel->resources.setup -
-                            stReps * sel->contiguousMemoryStageCycles);
-      oldTotal += oldStage;
-      plan.logicalStageCycles[idx] = handoff + nonContig;
-      keptNonContigTotal += plan.logicalStageCycles[idx];
-    }
-
-    const bool gridStrideBody =
-        firstStage.features.insideGridStrideLoopBody && reps > 1;
-    const bool autoBlockifyMultiWaveLoop =
-        !gridStrideBody && !hasMixedModeAutoBlockify &&
-        firstStage.features.insideAutoBlockifyV1Loop &&
-        ((impl.mode == StageMode::SIMD && reps >= 4) ||
-         (impl.mode == StageMode::SIMT && reps >= 2));
-    const bool treatAsWaveLoop = gridStrideBody || autoBlockifyMultiWaveLoop;
-    const int64_t evalPrograms =
-        treatAsWaveLoop
-            ? std::max<int64_t>(1, plan.runtimePhysicalProgramCount * stFactor)
-            : gLogical;
-    const int64_t evalIters = treatAsWaveLoop ? reps : 1;
-    const bool evalIsLoop = treatAsWaveLoop;
-    int64_t runTotalBytes = 0;
-    for (const auto &op : runOps)
-      runTotalBytes += op.bytes;
-    const bool tinyHelperInSpecializedKernel =
-        hasSpecializedNonContigStage && !evalIsLoop && runTotalBytes <= 4096;
-    const bool isCold =
-        tinyHelperInSpecializedKernel
-            ? false
-            : ContiguousMemoryCostModel::inferIsCold(kernelWsInt);
-    anyColdRun = anyColdRun || isCold;
-
-    auto eval = ContiguousMemoryCostModel::evaluateStageOps(
-        cParams, impl.mode, runOps, evalPrograms, pCores, baseWarps, stFactor,
-        evalIters, evalIsLoop, /*hasReduction=*/false, isCold,
-        /*productionAutoBlockify=*/true,
-        /*multiWaveHint=*/(gLogical >= 2 * pCores));
-
-    plan.logicalStageCycles[firstIdx] += eval.totalCycles;
-    plan.totalCycles = std::max(0.0, plan.totalCycles - oldTotal +
-                                         keptNonContigTotal + eval.totalCycles);
-    ++contigRuns;
-    contigTotalCycles += eval.totalCycles;
-    runIndices.clear();
-  };
-
-  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-    if (isStraightLineContig(idx)) {
-      if (!runIndices.empty()) {
-        const size_t prev = runIndices.back();
-        const auto &pImpl = plan.implementations[prev];
-        const auto &cImpl = plan.implementations[idx];
-        const auto &pStage = costTable.stages[prev];
-        const auto &cStage = costTable.stages[idx];
-        const bool sameDomain =
-            pImpl.mode == cImpl.mode &&
-            pImpl.superblockFactor == cImpl.superblockFactor &&
-            pImpl.localScope == cImpl.localScope &&
-            pStage.features.insideAutoBlockifyV1Loop ==
-                cStage.features.insideAutoBlockifyV1Loop &&
-            pStage.features.insideGridStrideLoopBody ==
-                cStage.features.insideGridStrideLoopBody &&
-            plan.runtimeStages[prev].loopIterationCount ==
-                plan.runtimeStages[idx].loopIterationCount;
-        if (!sameDomain)
-          flushStraightLineRun();
-      }
-      runIndices.push_back(idx);
-    } else if (!runIndices.empty() && isTransparentBridge(idx)) {
-      continue;
-    } else {
-      flushStraightLineRun();
-    }
-  }
-  flushStraightLineRun();
-
-  if (contigRuns <= 0)
-    return;
-
-  deductOverlappingContiguousSetupStages(plan, costTable, contigTotalCycles);
-
-  bool hasUnclaimedGlobalMemoryStage = false;
-  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-    const LogicalStageCost &st = costTable.stages[idx];
-    const StageImplementationCost *sel =
-        findImplementationCost(st, plan.implementations[idx]);
-    if (!sel || plan.logicalStageCycles[idx] <= 1.0e-12)
-      continue;
-    if (!sel->resources.contiguousMemoryClaimed &&
-        (st.workload.loadBytes > 0.0 || st.workload.storeBytes > 0.0 ||
-         st.model == "scalar_store" || st.model == "scalar_load")) {
-      hasUnclaimedGlobalMemoryStage = true;
-      break;
-    }
-  }
-  setDiagnostics(
-      plan, {{"contiguous_memory_v2_applied", true},
-             {"contiguous_memory_v2_owns_boundary",
-              !hasSpecializedNonContigStage && !hasUnclaimedGlobalMemoryStage},
-             {"contiguous_memory_v2_is_cold", anyColdRun},
-             {"contiguous_memory_v2_runs", contigRuns},
-             {"contiguous_memory_v2_total_system_cycles", contigTotalCycles}});
-}
-
-/// Apply route-level strided memory pricing: exact wave/tail HBM L128*128B
-/// roofline, SIMD 1D multi-core contention, SuperBlock F packing, and kernel-
-/// wide L2 cold/hot classification for all claimed strided stages.
-static void applyStridedMemorySchedule(StageRoutePlan &plan,
-                                       const StageCostTable &costTable,
-                                       int64_t logicalPrograms,
-                                       int64_t schedulingSlots) {
-  if (!costTable.stridedMemoryParameters)
-    return;
-
-  const auto &sParams = *costTable.stridedMemoryParameters;
-  const int64_t gLogical = std::max<int64_t>(1, logicalPrograms);
-  const int64_t pCores = std::max<int64_t>(1, schedulingSlots);
-  const int64_t baseWarps = std::max<int64_t>(1, costTable.baseSimtWarpCount);
-
-  double kernelWsBytes = 0.0;
-  bool hasCold1DLd = false;
-  bool hasCold1DSt = false;
-  double maxCold1DIsb = 0.0;
-  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-    const LogicalStageCost &st = costTable.stages[idx];
-    double stageFootprint = st.workload.loadBytes + st.workload.storeBytes;
-    const StageImplementationCost *sel =
-        findImplementationCost(st, plan.implementations[idx]);
-    if (sel && sel->resources.stridedMemoryClaimed &&
-        !sel->stridedOps.empty()) {
-      double stridedFootprint = 0.0;
-      for (const auto &op : sel->stridedOps) {
-        stridedFootprint +=
-            StridedMemoryCostModel::estimateOpFootprintBytes(op);
-        if (op.kind == StridedOpKind::ElemStrided1D) {
-          const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
-          const double isb =
-              static_cast<double>(std::max<int64_t>(1, op.S) * eb);
-          if (op.isStore)
-            hasCold1DSt = true;
-          else
-            hasCold1DLd = true;
-          maxCold1DIsb = std::max(maxCold1DIsb, isb);
-        }
-      }
-      stageFootprint = std::max(stageFootprint, stridedFootprint);
-    }
-    kernelWsBytes +=
-        stageFootprint *
-        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
-        static_cast<double>(gLogical);
-  }
-  const int64_t kernelWsInt =
-      static_cast<int64_t>(std::min(1e15, kernelWsBytes));
-  const bool isCold = StridedMemoryCostModel::inferIsCold(sParams, kernelWsInt);
-
-  const bool kernelHasUserLoop =
-      llvm::any_of(costTable.stages, [](const LogicalStageCost &st) {
-        return st.model != "auto_blockify_loop" &&
-               (st.features.hasLoop || st.iterationCount > 1);
-      });
-
-  // Calibrated 1650 MHz hardware cliff: multi-op cold 1D strided Read+Write
-  // kernels with isb >= 128B hit L2/MSHR RW contention when active warps per
-  // core reach >= 32 (W * F >= 32, e.g. GDN_7/8/9 at W=4, F=8 or W=8, F=4).
-  auto applyCold1DRwCliff = [&](double evalCycles, StageMode mode,
-                                int64_t stFactor) {
-    if (isCold && mode == StageMode::SIMT && hasCold1DLd && hasCold1DSt &&
-        maxCold1DIsb >= 128.0) {
-      const int64_t totalWarps = baseWarps * stFactor;
-      if (totalWarps >= 32) {
-        const double warpScale = static_cast<double>(totalWarps) / 32.0;
-        const double isbLog2 = std::log2(maxCold1DIsb / 128.0);
-        const double cliffMult =
-            1.0 + (sParams.system.simtCold1DRwWf32BasePenalty +
-                   sParams.system.simtCold1DRwWf32SlopePerLog2Isb * isbLog2) *
-                      warpScale;
-        evalCycles *= cliffMult;
-      }
-    }
-    return evalCycles;
-  };
-
-  auto computeNonStridedWave = [](const LogicalStageCost &st,
-                                  const StageImplementationCost *sel) {
-    const double fullBody =
-        std::max(0.0, sel->totalCycles - sel->resources.setup);
-    // Only let non-memory compute override stridedMemory when genuine ALU/dot/
-    // reduction compute dominates (never uncalibrated SIMT F>1 address issue).
-    const double computePerWave =
-        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
-        (sel->resources.compute + sel->resources.dot +
-         sel->resources.reduction + sel->resources.shuffle);
-    return (fullBody > sel->stridedMemoryStageCycles + 1.0e-6 &&
-            computePerWave > sel->stridedMemoryStageCycles * 0.5)
-               ? fullBody
-               : 0.0;
-  };
-
-  int64_t stridedStages = 0;
-  double stridedTotalCycles = 0.0;
-
-  if (!kernelHasUserLoop) {
-    // Pure straight-line kernel: coalesce same-domain strided stages into a
-    // single evaluateStageOps(mergedOps) call so waveFill, waveDispatch, and
-    // joint R+W roofline/overlap are not duplicated across split stages.
-    struct StraightLineGroup {
-      StageMode mode;
-      int64_t stFactor;
-      bool localScope;
-      llvm::SmallVector<size_t, 4> indices;
-    };
-    llvm::SmallVector<StraightLineGroup, 4> groups;
-    for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-      const LogicalStageCost &st = costTable.stages[idx];
-      const StageImplementationCost *sel =
-          findImplementationCost(st, plan.implementations[idx]);
-      if (!sel || !sel->resources.stridedMemoryClaimed ||
-          sel->stridedOps.empty())
-        continue;
-      if (plan.logicalStageCycles[idx] <= 1.0e-12)
-        continue;
-      const StageImplementation &impl = plan.implementations[idx];
-      const int64_t stFactor = (impl.mode == StageMode::SIMT)
-                                   ? std::max<int64_t>(1, impl.superblockFactor)
-                                   : 1;
-      auto *existing = llvm::find_if(groups, [&](const StraightLineGroup &g) {
-        return g.mode == impl.mode && g.stFactor == stFactor &&
-               g.localScope == impl.localScope;
-      });
-      if (existing != groups.end()) {
-        existing->indices.push_back(idx);
-      } else {
-        StraightLineGroup g{impl.mode, stFactor, impl.localScope, {idx}};
-        groups.push_back(std::move(g));
-      }
-    }
-
-    for (const StraightLineGroup &group : groups) {
-      llvm::SmallVector<StridedOpDesc, 16> mergedOps;
-      bool hasLoopAccum = false;
-      double oldTotal = 0.0;
-      double nonStridedTotal = 0.0;
-      for (size_t idx : group.indices) {
-        const LogicalStageCost &st = costTable.stages[idx];
-        const StageImplementationCost *sel =
-            findImplementationCost(st, plan.implementations[idx]);
-        for (const auto &op : sel->stridedOps)
-          mergedOps.push_back(op);
-        hasLoopAccum = hasLoopAccum || sel->stridedHasLoopAccum;
-        oldTotal += plan.logicalStageCycles[idx];
-        const double reps = static_cast<double>(
-            std::max<int64_t>(1, plan.runtimeStages[idx].loopIterationCount));
-        nonStridedTotal += reps * computeNonStridedWave(st, sel);
-      }
-
-      auto eval = StridedMemoryCostModel::evaluateStageOps(
-          sParams, group.mode, mergedOps, gLogical, pCores, baseWarps,
-          group.stFactor, /*kIters=*/1, /*isLoop=*/false, isCold, hasLoopAccum);
-      const double evalTotalCycles =
-          applyCold1DRwCliff(eval.totalCycles, group.mode, group.stFactor);
-      const double bodyCycles = std::max(evalTotalCycles, nonStridedTotal);
-
-      double newTotal = 0.0;
-      for (size_t gi = 0; gi < group.indices.size(); ++gi) {
-        const size_t idx = group.indices[gi];
-        const double handoff = plan.scopeHandoffCycles[idx];
-        const double stNew = handoff + (gi == 0 ? bodyCycles : 0.0);
-        plan.logicalStageCycles[idx] = stNew;
-        newTotal += stNew;
-      }
-      plan.totalCycles = std::max(0.0, plan.totalCycles - oldTotal + newTotal);
-      stridedStages += static_cast<int64_t>(group.indices.size());
-      stridedTotalCycles += evalTotalCycles;
-    }
-  } else {
-    for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-      const LogicalStageCost &st = costTable.stages[idx];
-      const StageImplementationCost *sel =
-          findImplementationCost(st, plan.implementations[idx]);
-      if (!sel || !sel->resources.stridedMemoryClaimed ||
-          sel->stridedOps.empty())
-        continue;
-      if (plan.logicalStageCycles[idx] <= 1.0e-12)
-        continue;
-
-      const StageImplementation &impl = plan.implementations[idx];
-      const int64_t stFactor = (impl.mode == StageMode::SIMT)
-                                   ? std::max<int64_t>(1, impl.superblockFactor)
-                                   : 1;
-      const bool isLoop = st.features.hasLoop && st.iterationCount > 1;
-      auto eval = StridedMemoryCostModel::evaluateStageOps(
-          sParams, impl.mode, sel->stridedOps, gLogical, pCores, baseWarps,
-          stFactor, std::max<int64_t>(1, st.iterationCount), isLoop, isCold,
-          sel->stridedHasLoopAccum);
-      const double evalTotalCycles =
-          applyCold1DRwCliff(eval.totalCycles, impl.mode, stFactor);
-
-      const double oldStage = plan.logicalStageCycles[idx];
-      const double handoff = plan.scopeHandoffCycles[idx];
-      const double reps = static_cast<double>(
-          std::max<int64_t>(1, plan.runtimeStages[idx].loopIterationCount));
-      const double nonStridedWave = computeNonStridedWave(st, sel);
-      const double newStage =
-          handoff + std::max(evalTotalCycles, reps * nonStridedWave);
-      plan.logicalStageCycles[idx] = newStage;
-      plan.totalCycles = std::max(0.0, plan.totalCycles - oldStage + newStage);
-      ++stridedStages;
-      stridedTotalCycles += evalTotalCycles;
-    }
-  }
-
-  if (stridedStages == 0)
-    return;
-
-  // Deduct overlapping pure-setup stages (e.g. index generation) already
-  // absorbed inside strided stage body, identical to contiguous scheduling.
-  deductOverlappingContiguousSetupStages(plan, costTable, stridedTotalCycles);
-
-  // In pure straight-line multi-wave strided kernels (e.g. GDN), tiny (<=16B)
-  // cached scalar loads (LDG.C / scalar-core LD) and posted scalar stores
-  // (STG.C / ST_DEV) execute in parallel with the strided MTE/LDG pipeline.
-  if (!kernelHasUserLoop && gLogical > pCores && stridedTotalCycles > 0.0) {
-    double scalarOverlapBudget = stridedTotalCycles;
-    for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-      if (scalarOverlapBudget <= 1.0e-12)
-        break;
-      const LogicalStageCost &st = costTable.stages[idx];
-      const StageImplementationCost *sel =
-          findImplementationCost(st, plan.implementations[idx]);
-      if (!sel || plan.logicalStageCycles[idx] <= 1.0e-12)
-        continue;
-      if (sel->resources.stridedMemoryClaimed ||
-          sel->resources.contiguousMemoryClaimed)
-        continue;
-      if (st.model != "scalar_load" && st.model != "scalar_store")
-        continue;
-      if (st.features.hasLoop || st.iterationCount > 1 || st.features.hasDot ||
-          st.features.hasReduction || st.features.hasPrefixScan ||
-          st.features.hasAtomicMemory || st.features.hasIndirectMemory)
-        continue;
-      if ((st.workload.loadBytes + st.workload.storeBytes) > 16.0)
-        continue;
-      if (plan.scopeHandoffCycles[idx] > 1.0e-12)
-        continue;
-      const double body = plan.logicalStageCycles[idx];
-      const double deduct = std::min(body, scalarOverlapBudget);
-      plan.logicalStageCycles[idx] = std::max(0.0, body - deduct);
-      plan.totalCycles = std::max(0.0, plan.totalCycles - deduct);
-      scalarOverlapBudget = std::max(0.0, scalarOverlapBudget - deduct);
-    }
-  }
-
-  bool hasUnclaimedGlobalMemoryStage = false;
-  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
-    const LogicalStageCost &st = costTable.stages[idx];
-    const StageImplementationCost *sel =
-        findImplementationCost(st, plan.implementations[idx]);
-    if (!sel || plan.logicalStageCycles[idx] <= 1.0e-12)
-      continue;
-    if (!sel->resources.stridedMemoryClaimed &&
-        !sel->resources.contiguousMemoryClaimed &&
-        (st.workload.loadBytes > 0.0 || st.workload.storeBytes > 0.0 ||
-         st.model == "scalar_store" || st.model == "scalar_load")) {
-      hasUnclaimedGlobalMemoryStage = true;
-      break;
-    }
-  }
-  setDiagnostics(
-      plan,
-      {{"strided_memory_v1_applied", true},
-       {"strided_memory_v1_owns_boundary", !hasUnclaimedGlobalMemoryStage},
-       {"strided_memory_v1_is_cold", isCold},
-       {"strided_memory_v1_stages", stridedStages},
-       {"strided_memory_v1_total_system_cycles", stridedTotalCycles}});
-}
-
 /// Compose one-group Stage costs according to the schedule that the backend
 /// actually materializes on the most-loaded scheduling slot.
 ///
 /// AutoBlockify first assigns Q=ceil(P/C) logical programs to that slot.
-// One FP32 add between two flat loads and one flat store can overlap the
-// following AutoBlockify iteration with the current iteration's store.
-static std::optional<double>
-directSimdAddIterationCycles(const StageCostTable &table) {
-  if (table.simdIndependentLoadGroupBytesPerCycle <= 0.0)
-    return std::nullopt;
-  int64_t elements = 0;
-  int64_t loads = 0;
-  int64_t stores = 0;
-  double adds = 0.0;
-  for (const LogicalStageCost &stage : table.stages) {
-    if (stage.features.hasPrefixScan || stage.features.hasReduction ||
-        stage.features.hasIndirectMemory || stage.features.hasAtomicMemory ||
-        stage.model == "independent_pipelined_loop" ||
-        stage.workload.scalarLoadCount > 0.0 ||
-        stage.workload.scalarStoreCount > 0.0)
-      return std::nullopt;
-    for (const auto &entry : stage.workload.operationCounts) {
-      const llvm::StringRef op = entry.getKey();
-      if (op != "f32.add" && op != "generic.issue" &&
-          op != "simd.folded_flat_address" && op != "urem" &&
-          op != "fp32.saturated.arith.addi" &&
-          op != "fp32.saturated.arith.muli" &&
-          op != "fp32.saturated.arith.ceildivui" &&
-          op != "fp32.saturated.arith.minui" &&
-          op != "fp32.saturated.arith.divui")
-        return std::nullopt;
-    }
-    for (const StageMemoryAccess &access : stage.workload.memoryAccesses) {
-      const int64_t width = access.provenContiguousElements();
-      if (!stage.features.insideAutoBlockifyV1Loop ||
-          access.elementBits != 32 || access.effectiveRank() != 1 ||
-          access.count != 1.0 || !access.isFlatContiguous() || width <= 0 ||
-          (elements > 0 && elements != width))
-        return std::nullopt;
-      elements = width;
-      if (access.store) {
-        ++stores;
-        if (auto it = stage.workload.operationCounts.find("f32.add");
-            it != stage.workload.operationCounts.end())
-          for (const auto &[extent, count] : it->second)
-            if (extent == width)
-              adds += count;
-      } else {
-        ++loads;
-      }
-    }
-  }
-  if (loads != 2 || stores != 1 || adds != 1.0)
-    return std::nullopt;
-  const double loadBytes = static_cast<double>(elements) * loads * 4.0;
-  return table.simdIndependentLoadGroupIterationStartupCycles +
-         loadBytes / table.simdIndependentLoadGroupBytesPerCycle;
-}
-
 static bool applyRuntimeSchedule(StageRoutePlan &plan,
                                  const StageCostTable &costTable,
                                  const ScopeHandoffCost &scopeHandoff) {
@@ -3514,34 +2578,14 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   const int64_t wholeKernelGroupIterations = parentSchedule.wholeIterations;
   const int64_t mixedLoopIterations = parentSchedule.mixedIterations;
 
-  // A pure-SIMT SuperBlock requires at least one complete F-wide group on the
-  // most-loaded parent slot.  A masked tail with Q<F executes no aggregated
-  // logical-program work; admitting it lets an uncalibrated wide-tail body win
-  // even though the backend reports an effective runtime factor of one.
-  // Keep ContiguousMemoryCostModel / StridedMemoryCostModel factor plans
-  // exported for explicit F>1 evaluation (auto selection still excludes
-  // runtimeFullGroupCount == 0).
-  bool hasClaimedDirectMemory = false;
-  for (size_t idx = 0;
-       idx < costTable.stages.size() && idx < plan.implementations.size();
-       ++idx) {
-    const StageImplementationCost *sel = findImplementationCost(
-        costTable.stages[idx], plan.implementations[idx]);
-    if (sel && (sel->resources.stridedMemoryClaimed ||
-                sel->resources.contiguousMemoryClaimed)) {
-      hasClaimedDirectMemory = true;
-      break;
-    }
-  }
-  if (plan.candidate == StageKernelRouteKind::AllSIMT && factor > 1 &&
-      fullGroups == 0 && !hasClaimedDirectMemory)
-    return false;
-
-  // SuperBlock changes the number of logical programs executed by each
-  // parent block; it does not divide the NPUIR V1 launch block count.  The
-  // runtime launches one parent block per active scheduling slot and advances
-  // that block through any remaining groups.
-  plan.runtimePhysicalProgramCount = std::min(logicalPrograms, launchCores);
+  // A whole-kernel SIMT SuperBlock materializes F logical programs in one
+  // physical block.
+  const int64_t launchedPhysicalPrograms =
+      plan.candidate == StageKernelRouteKind::AllSIMT
+          ? ceilDivNonNegative(logicalPrograms, factor)
+          : logicalPrograms;
+  plan.runtimePhysicalProgramCount =
+      std::min(launchedPhysicalPrograms, launchCores);
   plan.runtimeSchedulingSlotCount = std::min(logicalPrograms, schedulingSlots);
   plan.runtimeLogicalProgramsPerSchedulingSlot = programsPerSchedulingSlot;
   plan.runtimeFullGroupCount = fullGroups;
@@ -3563,25 +2607,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         return stage.model == "auto_blockify_dispatch" ||
                stage.model == "auto_blockify_loop";
       });
-
   const bool hasGridStrideLoop =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
         return stage.features.isGridStrideLoopShell;
       });
-  const bool priceParentClasses =
-      hasV1Schedule && !hasGridStrideLoop && !usesCubeExecution &&
-      plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1 &&
-      programsPerSchedulingSlot > 1 &&
-      llvm::none_of(costTable.stages, [](const LogicalStageCost &stage) {
-        const auto &f = stage.features;
-        return f.hasPrefixScan || f.hasReduction || f.hasIndirectMemory ||
-               f.hasAtomicMemory || stage.model == "independent_pipelined_loop";
-      });
-  if (priceParentClasses) {
-    plan.fullPhysicalParentCount = logicalPrograms / programsPerSchedulingSlot;
-    plan.partialPhysicalParentPrograms =
-        logicalPrograms % programsPerSchedulingSlot;
-  }
   std::vector<double> unscaledStageCycles = plan.logicalStageCycles;
   std::vector<double> unscaledHandoffCycles = plan.scopeHandoffCycles;
   plan.totalCycles = 0.0;
@@ -3590,6 +2619,36 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   // parent loop.
   const RuntimeSchedule perStageSchedule = makeRuntimeSchedule(
       logicalPrograms, usesCubeExecution ? aiCores : vectorCores, factor);
+
+  auto simdScanOwnsDirectMemoryStage = [&](size_t stageIndex) {
+    const LogicalStageCost &memoryStage = costTable.stages[stageIndex];
+    if (!memoryStage.features.insideGridStrideLoopBody ||
+        plan.implementations[stageIndex].mode != StageMode::SIMD ||
+        (memoryStage.model != "continuous_tile_memory" &&
+         memoryStage.model != "continuous_tile_store") ||
+        !memoryStage.features.hasContiguousMemory ||
+        memoryStage.features.hasIndirectMemory || memoryStage.features.hasDot ||
+        memoryStage.features.hasReduction || memoryStage.features.hasPrefixScan)
+      return false;
+
+    size_t begin = stageIndex;
+    while (begin > 0 &&
+           costTable.stages[begin - 1].features.insideGridStrideLoopBody)
+      --begin;
+    size_t end = stageIndex + 1;
+    while (end < costTable.stages.size() &&
+           costTable.stages[end].features.insideGridStrideLoopBody)
+      ++end;
+    for (size_t scanIndex = begin; scanIndex < end; ++scanIndex) {
+      if (plan.implementations[scanIndex].mode != StageMode::SIMD)
+        continue;
+      const StageImplementationCost *scan = findImplementationCost(
+          costTable.stages[scanIndex], plan.implementations[scanIndex]);
+      if (scan && scan->resources.gridStridePrefixScanBody > 0.0)
+        return true;
+    }
+    return false;
+  };
 
   for (size_t index = 0; index < costTable.stages.size(); ++index) {
     const LogicalStageCost &stage = costTable.stages[index];
@@ -3638,7 +2697,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
             0 &&
         costTable.logicalProgramCountHint > 0) {
       const double bytesPerIteration =
-          workingSetBytesPerIteration(stage.workload);
+          stage.workload.loadBytes + stage.workload.storeBytes;
       const double workingSetBytes =
           bytesPerIteration *
           static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
@@ -3737,7 +2796,181 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
               ? schedule.mixedIterations
               : schedule.programsPerSlot;
 
-    if (!hasV1Schedule) {
+    // A whole-kernel F1 recurrence pays a completion envelope once per
+    // resident iteration.  Calibrate the short-work regime from the actual
+    // runtime schedule and saturate at the steady-state 10k-cycle tail; the
+    // Stage model does not know this runtime iteration count yet.
+    const bool wholeKernelF1Recurrence =
+        plan.candidate == StageKernelRouteKind::AllSIMT && factor == 1 &&
+        plan.implementations[index].mode == StageMode::SIMT &&
+        !plan.implementations[index].localScope;
+    if (wholeKernelF1Recurrence &&
+        stage.model == "loop_carried_recurrence" &&
+        runtime.loopIterationCount > 0) {
+      const double completionPerIteration = std::min(
+          10000.0, 6200.0 +
+                          38.0 * static_cast<double>(runtime.loopIterationCount));
+      fullBody += completionPerIteration;
+      plan.diagnostic<bool>("simt_recurrence_completion_applied") = true;
+      plan.diagnostic<double>(
+          "simt_recurrence_completion_system_cycles") +=
+          completionPerIteration;
+      plan.diagnostic<int64_t>("simt_recurrence_completion_iterations") =
+          runtime.loopIterationCount;
+    }
+
+    // A local SIMT recurrence has a short-work completion envelope only for
+    // the smallest superblock workload.  Larger workloads already amortize
+    // this handoff in their measured body; applying the envelope there would
+    // double count it and overpredict Mixed F4 by 12--18%.  Keep the decision
+    // here, after the runtime schedule is known, instead of in the static
+    // Stage model.
+    const bool shortMixedLocalRecurrence =
+        plan.candidate == StageKernelRouteKind::Mixed && factor == 4 &&
+        plan.implementations[index].mode == StageMode::SIMT &&
+        plan.implementations[index].localScope &&
+        stage.model == "loop_carried_recurrence" &&
+        costTable.logicalProgramCountHint > 0 &&
+        costTable.logicalProgramCountHint <= 512 &&
+        runtime.loopIterationCount > 0;
+    if (shortMixedLocalRecurrence) {
+      const double completionPerIteration = std::min(
+          10000.0, 6200.0 +
+                          38.0 * static_cast<double>(runtime.loopIterationCount));
+      fullBody += completionPerIteration;
+      plan.diagnostic<bool>("mixed_short_recurrence_completion_applied") =
+          true;
+      plan.diagnostic<double>(
+          "mixed_short_recurrence_completion_system_cycles") +=
+          completionPerIteration;
+      plan.diagnostic<int64_t>("mixed_short_recurrence_completion_iterations") =
+          runtime.loopIterationCount;
+    }
+
+    if (hasGridStrideLoop) {
+      const bool repeatedByGridStrideLoop =
+          stage.features.isGridStrideLoopShell ||
+          stage.features.insideGridStrideLoopBody;
+      const int64_t repetitions =
+          repeatedByGridStrideLoop ? perStageSchedule.programsPerSlot : 1;
+      runtime.loopIterationCount = repetitions;
+      double repeatedBody = fullBody;
+      if (repeatedByGridStrideLoop && simdScanOwnsDirectMemoryStage(index)) {
+        plan.diagnostic<bool>(
+            "grid_stride_simd_scan_memory_ownership_applied") = true;
+        plan.diagnostic<double>(
+            "grid_stride_simd_scan_memory_ownership_system_cycles") +=
+            static_cast<double>(repetitions) * repeatedBody;
+        repeatedBody = 0.0;
+      }
+      if (repeatedByGridStrideLoop &&
+          plan.candidate == StageKernelRouteKind::AllSIMT) {
+        // A source grid-stride loop already serializes its body over the
+        // resident program ids.
+        const StageImplementationCost *factorOne = findImplementationCost(
+            stage, StageImplementation{StageMode::SIMT, 1, false, 1});
+        if (!factorOne)
+          return false;
+        if (selected->resources.gridStrideFactorSpecificResourceBody) {
+          repeatedBody = std::max(
+              0.0, (selected->totalCycles - selected->resources.setup) /
+                       static_cast<double>(factor));
+          // The SIMT scan Q sweep prices the scan engine after removing its GM
+          // transfers.
+          if (stage.features.hasPrefixScan &&
+              stage.features.hasContiguousMemory &&
+              !stage.features.hasIndirectMemory &&
+              selected->resources.gridStridePrefixScanBody > 0.0 &&
+              factorOne->resources.gridStridePrefixScanBody > 0.0) {
+            auto directMemory = [](const StageResourceCycles &resources) {
+              return resources.load + resources.store +
+                     resources.continuousLoadGroup +
+                     resources.continuousStoreGroup;
+            };
+            const double selectedMemory = directMemory(selected->resources);
+            const double factorOneMemory = directMemory(factorOne->resources);
+            const double selectedBound = std::max(
+                selected->resources.gridStridePrefixScanBody + selectedMemory,
+                selected->resources.issue);
+            const double factorOneMemoryBound = std::max(
+                selected->resources.gridStridePrefixScanBody + factorOneMemory,
+                selected->resources.issue);
+            const double adjustmentPerStage =
+                static_cast<double>(
+                    std::max<int64_t>(1, stage.iterationCount)) *
+                (factorOneMemoryBound - selectedBound);
+            if (std::abs(adjustmentPerStage) > 1.0e-9) {
+              repeatedBody += adjustmentPerStage;
+              plan.diagnostic<bool>(
+                  "grid_stride_factor1_direct_memory_applied") = true;
+              plan.diagnostic<double>(
+                  "grid_stride_factor1_direct_memory_adjustment_system_"
+                  "cycles") +=
+                  static_cast<double>(repetitions) * adjustmentPerStage;
+            }
+          }
+          if (factor > 1)
+            runtime.tailMode =
+                "source_grid_stride_factor_specific_resource_body";
+        } else {
+          repeatedBody = std::max(0.0, factorOne->totalCycles -
+                                           factorOne->resources.setup);
+        }
+        if (factor > 1 &&
+            !selected->resources.gridStrideFactorSpecificResourceBody) {
+          plan.diagnostic<bool>("grid_stride_factor1_body_applied") = true;
+          runtime.tailMode = "source_grid_stride_factor1_body";
+        }
+
+        // The generic GM rates come from a rotating cold-memory sweep.
+        const double bytesPerLogicalProgram =
+            stage.workload.loadBytes + stage.workload.storeBytes;
+        const double workingSetBytes =
+            bytesPerLogicalProgram *
+            static_cast<double>(costTable.logicalProgramCountHint);
+        const bool directContiguousMemory =
+            stage.model == "independent_pipelined_loop" &&
+            stage.features.hasContiguousMemory &&
+            !stage.features.hasIndirectMemory && !stage.features.hasDot &&
+            !stage.features.hasReduction && !stage.features.hasPrefixScan &&
+            factorOne->resources.continuousLoadGroup == 0.0 &&
+            factorOne->resources.continuousStoreGroup == 0.0 &&
+            factorOne->resources.indirectLoadGroup == 0.0 &&
+            factorOne->resources.sharedLayout == 0.0;
+        if (directContiguousMemory && workingSetBytes > 0.0 &&
+            workingSetBytes <=
+                static_cast<double>(
+                    costTable.simtGridStrideResidentMemoryMaximumBytes) &&
+            costTable.simtGridStrideResidentLoadWarpInstructionsPerCycle >
+                0.0 &&
+            costTable.simtGridStrideResidentStoreWarpInstructionsPerCycle >
+                0.0) {
+          const double coldMemory =
+              factorOne->resources.load + factorOne->resources.store;
+          const double residentMemory =
+              stage.workload.loadWarpInstructions /
+                  costTable.simtGridStrideResidentLoadWarpInstructionsPerCycle +
+              stage.workload.storeWarpInstructions /
+                  costTable.simtGridStrideResidentStoreWarpInstructionsPerCycle;
+          const double before = repeatedBody;
+          repeatedBody =
+              std::max(0.0, repeatedBody - coldMemory + residentMemory);
+          plan.diagnostic<bool>("grid_stride_resident_memory_applied") = true;
+          plan.diagnostic<double>(
+              "grid_stride_resident_memory_working_set_bytes") =
+              std::max(plan.diagnostic<double>(
+                           "grid_stride_resident_memory_working_set_bytes"),
+                       workingSetBytes);
+          plan.diagnostic<double>(
+              "grid_stride_resident_memory_adjustment_system_cycles") +=
+              static_cast<double>(repetitions) * (repeatedBody - before);
+          plan.diagnostic<std::string>("grid_stride_resident_memory_evidence") =
+              costTable.simtGridStrideResidentMemoryEvidence;
+        }
+      }
+      scaledStageCycles = setup + repetitions * repeatedBody;
+      scaledHandoffCycles *= repetitions;
+    } else if (!hasV1Schedule) {
       if (plan.candidate == StageKernelRouteKind::Mixed &&
           plan.implementations[index].mode == StageMode::SIMT &&
           plan.implementations[index].localScope) {
@@ -3769,8 +3002,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
-                                      stage, *selected, schedule.tailPrograms) -
-                                  computePredicatedRecurrenceTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         scaledHandoffCycles *= repetitions;
       }
@@ -3788,20 +3019,11 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         scaledStageCycles = setup + schedule.programsPerSlot * fullBody;
         scaledHandoffCycles *= schedule.programsPerSlot;
       } else if (plan.candidate == StageKernelRouteKind::AllSIMT) {
-        const auto &tailBodies = selected->predicatedTailBodyCycles;
-        if (schedule.tailPrograms > 0 &&
-            static_cast<size_t>(schedule.tailPrograms) <= tailBodies.size()) {
-          scaledStageCycles = setup + schedule.fullGroups * fullBody +
-                              tailBodies[schedule.tailPrograms - 1];
-        } else {
-          scaledStageCycles = setup + schedule.wholeIterations * fullBody;
-          scaledStageCycles =
-              std::max(setup, scaledStageCycles -
-                                  genericPredicatedDotTailCredit(
-                                      stage, *selected, schedule.tailPrograms) -
-                                  computePredicatedRecurrenceTailCredit(
-                                      stage, *selected, schedule.tailPrograms));
-        }
+        scaledStageCycles = setup + schedule.wholeIterations * fullBody;
+        scaledStageCycles =
+            std::max(setup, scaledStageCycles -
+                                genericPredicatedDotTailCredit(
+                                    stage, *selected, schedule.tailPrograms));
         scaledHandoffCycles *= schedule.wholeIterations;
       } else {
         double tailUnitCycles = selected->totalCycles;
@@ -3824,94 +3046,39 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       }
     }
 
-    if (hasGridStrideLoop &&
-        simdScanOwnsDirectMemoryStage(costTable, plan, index)) {
-      plan.diagnostic<bool>("grid_stride_simd_scan_memory_ownership_applied") =
-          true;
-      plan.diagnostic<double>(
-          "grid_stride_simd_scan_memory_ownership_system_cycles") +=
-          std::max(0.0, scaledStageCycles - setup);
-      scaledStageCycles = setup;
-    }
-    if (priceParentClasses && (stage.features.insideAutoBlockifyV1Loop ||
-                               stage.model == "auto_blockify_loop"))
-      plan.cyclesPerLogicalProgram += fullBody + unscaledHandoffCycles[index];
-    if (stage.model == "loop_carried_recurrence" &&
-        (plan.candidate == StageKernelRouteKind::AllSIMD ||
-         plan.candidate == StageKernelRouteKind::AllSIMT)) {
-      const int64_t llcReps = plan.candidate == StageKernelRouteKind::AllSIMD
-                                  ? schedule.programsPerSlot
-                                  : schedule.wholeIterations;
-      scaledStageCycles += computeRecurrenceLlcMissPenalty(
-          costTable, stage, *selected, schedule.slots, llcReps);
+    // AIC dot work is issued by the parent loop. Mixed SuperBlock packing
+    // shares part of the dot service across logical programs, but the share
+    // is not complete once a scheduling slot contains multiple groups. The
+    // square-root overlap credit is a hardware occupancy term: it grows with
+    // the number of logical programs on the loaded slot and is proportional to
+    // the extra SuperBlock groups. It applies only to SIMD dot stages in a
+    // Mixed route; SIMT scopes and pure SIMD retain their measured formulas.
+    if (plan.candidate == StageKernelRouteKind::Mixed &&
+        plan.implementations[index].mode == StageMode::SIMD &&
+        stage.features.hasDot && factor > 1 &&
+        programsPerSchedulingSlot > 0) {
+      const double perProgramDotCycles =
+          selected->resources.dot > 0.0
+              ? selected->resources.dot
+              : std::max(0.0, fullBody / static_cast<double>(factor));
+      const double overlapPrograms =
+          0.5 * static_cast<double>(factor - 1) *
+          std::sqrt(static_cast<double>(programsPerSchedulingSlot));
+      const double overlapCycles =
+          std::max(0.0, overlapPrograms * perProgramDotCycles);
+      if (overlapCycles > 0.0) {
+        scaledStageCycles = std::max(setup, scaledStageCycles - overlapCycles);
+        plan.diagnostic<bool>("mixed_dot_overlap_credit_applied") = true;
+        plan.diagnostic<double>(
+            "mixed_dot_overlap_credit_system_cycles") += overlapCycles;
+        plan.diagnostic<double>("mixed_dot_overlap_credit_programs") +=
+            overlapPrograms;
+      }
     }
     scaledStageCycles += scaledHandoffCycles;
     plan.logicalStageCycles[index] = scaledStageCycles;
     plan.scopeHandoffCycles[index] = scaledHandoffCycles;
     plan.totalCycles += scaledStageCycles;
-  }
-  if (hasV1Schedule && !hasGridStrideLoop && !usesCubeExecution &&
-      plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1 &&
-      plan.runtimePhysicalProgramCount == vectorCores &&
-      programsPerSchedulingSlot <= 2) {
-    if (auto iterationCycles = directSimdAddIterationCycles(costTable)) {
-      plan.diagnostic<bool>("direct_simd_add_pipeline_applied") = true;
-      if (priceParentClasses &&
-          plan.cyclesPerLogicalProgram > *iterationCycles) {
-        const double creditRatio =
-            1.0 - *iterationCycles / plan.cyclesPerLogicalProgram;
-        for (size_t index = 0; index < costTable.stages.size(); ++index) {
-          if (!costTable.stages[index].features.insideAutoBlockifyV1Loop)
-            continue;
-          const double repeatedCycles = std::max(
-              0.0, plan.logicalStageCycles[index] - unscaledStageCycles[index]);
-          const double credit = creditRatio * repeatedCycles;
-          plan.logicalStageCycles[index] -= credit;
-          plan.totalCycles -= credit;
-        }
-        plan.diagnostic<double>("direct_simd_add_additional_iteration_cycles") =
-            *iterationCycles;
-      }
-    }
-  }
-  if (plan.candidate == StageKernelRouteKind::AllSIMD &&
-      (costTable.simdIndependentLoopExpDivPairCyclesPerElement > 0.0 ||
-       costTable.simdIndependentLoopPredicateSelectCyclesPerElement > 0.0)) {
-    const auto operationElements = [](const StageWorkload &work,
-                                      llvm::StringRef operation) {
-      const auto found = work.operationCounts.find(operation);
-      if (found == work.operationCounts.end())
-        return 0.0;
-      double elements = 0.0;
-      for (const auto &[width, count] : found->second)
-        elements += static_cast<double>(width) * count;
-      return elements;
-    };
-    for (size_t index = 0; index < costTable.stages.size(); ++index) {
-      const LogicalStageCost &stage = costTable.stages[index];
-      if (stage.model != "independent_pipelined_loop")
-        continue;
-      const double expDivElements =
-          std::min(operationElements(stage.workload, "f32.exp"),
-                   operationElements(stage.workload, "f32.div"));
-      const double selectElements =
-          operationElements(stage.workload, "predicate.select");
-      const double perIteration =
-          expDivElements *
-              costTable.simdIndependentLoopExpDivPairCyclesPerElement +
-          selectElements *
-              costTable.simdIndependentLoopPredicateSelectCyclesPerElement;
-      const double completion =
-          static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
-          perIteration;
-      if (completion <= 0.0)
-        continue;
-      plan.logicalStageCycles[index] += completion;
-      plan.totalCycles += completion;
-      plan.diagnostic<double>(
-          "independent_loop_composition_completion_system_cycles") +=
-          completion;
-    }
   }
   // The P=1 straight-line SIMT scan lowers to one external helper.
   if (plan.candidate == StageKernelRouteKind::AllSIMT &&
@@ -3920,12 +3087,11 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     bool hasStraightLineScan = false;
     for (size_t index = 0; index < costTable.stages.size(); ++index) {
       const LogicalStageCost &stage = costTable.stages[index];
-      const bool matches =
+      hasStraightLineScan |=
           plan.implementations[index].mode == StageMode::SIMT &&
           stage.model == "prefix_scan" && !stage.features.hasLoop &&
           !stage.features.isGridStrideLoopShell &&
           !stage.features.insideGridStrideLoopBody;
-      hasStraightLineScan |= matches;
     }
     if (hasStraightLineScan) {
       for (size_t index = 0; index < costTable.stages.size(); ++index) {
@@ -3966,69 +3132,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       }
     }
   }
-  if (plan.candidate == StageKernelRouteKind::AllSIMT &&
-      costTable.simtStraightLinePrefixScanKernelCompletionCycles > 0.0) {
-    std::optional<size_t> scanOwner;
-    for (size_t index = 0; index < costTable.stages.size(); ++index) {
-      const LogicalStageCost &stage = costTable.stages[index];
-      if (plan.implementations[index].mode == StageMode::SIMT &&
-          stage.model == "prefix_scan" && !stage.features.hasLoop &&
-          !stage.features.isGridStrideLoopShell &&
-          !stage.features.insideGridStrideLoopBody) {
-        if (scanOwner) {
-          scanOwner.reset();
-          break;
-        }
-        scanOwner = index;
-      }
-    }
-    if (scanOwner && !fittedScanOwnsCompletion(*scanOwner, costTable, plan)) {
-      // Helper completion is serialized within a parent. Concurrent parents
-      // contribute through the critical finish time.
-      const double completion =
-          static_cast<double>(
-              std::max<int64_t>(1, plan.runtimeLoopIterationCount)) *
-          costTable.simtStraightLinePrefixScanKernelCompletionCycles;
-      plan.logicalStageCycles[*scanOwner] += completion;
-      plan.totalCycles += completion;
-      plan.diagnostic<double>(
-          "straight_line_simt_scan_kernel_completion_system_cycles") =
-          completion;
-    }
-  }
-  if (plan.candidate == StageKernelRouteKind::AllSIMD &&
-      costTable.simdNonUnitPrefixScanKernelCompletionCycles > 0.0) {
-    std::optional<size_t> scanOwner;
-    bool coveredByStrideFit = false;
-    for (size_t index = 0; index < costTable.stages.size(); ++index) {
-      const LogicalStageCost &stage = costTable.stages[index];
-      double nonUnitScans = 0.0;
-      for (const auto &[key, count] : stage.workload.prefixScanCounts)
-        if (std::get<2>(key) > 1 && std::get<3>(key) == 1)
-          nonUnitScans += count;
-      if (nonUnitScans <= 0.0)
-        continue;
-      if (scanOwner) {
-        scanOwner.reset();
-        break;
-      }
-      const auto *selected =
-          findImplementationCost(stage, plan.implementations[index]);
-      coveredByStrideFit =
-          selected &&
-          selected->resources.nonUnitStrideScanCompletionCount >= nonUnitScans;
-      scanOwner = index;
-    }
-    if (scanOwner && !coveredByStrideFit &&
-        !fittedScanOwnsCompletion(*scanOwner, costTable, plan)) {
-      const double completion =
-          costTable.simdNonUnitPrefixScanKernelCompletionCycles;
-      plan.logicalStageCycles[*scanOwner] += completion;
-      plan.totalCycles += completion;
-      plan.diagnostic<double>(
-          "non_unit_simd_scan_kernel_completion_system_cycles") = completion;
-    }
-  }
   if (plan.candidate == StageKernelRouteKind::AllSIMD &&
       costTable.simdLoadOperationStartupCycles > 0.0) {
     const bool hasIndirectAddressDependency =
@@ -4037,25 +3140,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         });
     int64_t runOperations = 0;
     int64_t runRepetitions = 0;
-    size_t lastLoadStage = 0;
-    bool tiny16BitLoadRun = true;
     std::string runDomain;
     auto flushLoadRun = [&]() {
-      const bool tinyPair =
-          tiny16BitLoadRun && runOperations == 2 && runRepetitions == 1 &&
-          plan.runtimePhysicalProgramCount == 1 &&
-          costTable.simdTiny16BitSecondLoadStartupCycles > 0.0;
-      if (!hasIndirectAddressDependency && tinyPair) {
-        const double credit =
-            std::clamp(costTable.simdLoadOperationStartupCycles -
-                           costTable.simdTiny16BitSecondLoadStartupCycles,
-                       0.0, plan.logicalStageCycles[lastLoadStage]);
-        plan.logicalStageCycles[lastLoadStage] -= credit;
-        plan.totalCycles -= credit;
-        plan.diagnostic<double>(
-            "tiny_16bit_second_load_startup_credit_cycles") = credit;
-      } else if (!hasIndirectAddressDependency && runOperations >= 3 &&
-                 runRepetitions > 0) {
+      if (!hasIndirectAddressDependency && runOperations >= 3 &&
+          runRepetitions > 0) {
         const double adjustment = static_cast<double>(runOperations - 1) *
                                   costTable.simdLoadOperationStartupCycles *
                                   static_cast<double>(runRepetitions);
@@ -4075,7 +3163,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       }
       runOperations = 0;
       runRepetitions = 0;
-      tiny16BitLoadRun = true;
       runDomain.clear();
     };
     for (size_t index = 0; index <= costTable.stages.size(); ++index) {
@@ -4092,7 +3179,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
             exactNonNegativeWorkCount(stage.workload.loadOperations);
         eligible =
             selected && plan.implementations[index].mode == StageMode::SIMD &&
-            !selected->resources.contiguousMemoryClaimed &&
             stage.model == "continuous_tile_memory" && exactLoads &&
             *exactLoads > 0 && stage.workload.storeOperations == 0.0 &&
             stage.features.hasContiguousMemory && !stage.features.hasLoop &&
@@ -4126,13 +3212,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         flushLoadRun();
       }
       if (eligible) {
-        const auto &loads = costTable.stages[index].workload.memoryAccesses;
-        tiny16BitLoadRun &= operations == 1 && loads.size() == 1 &&
-                            loads.front().elementBits == 16 &&
-                            loads.front().isFlatContiguous() &&
-                            loads.front().provenContiguousElements() > 0 &&
-                            loads.front().provenContiguousElements() <= 16;
-        lastLoadStage = index;
         if (runOperations == 0) {
           runRepetitions = repetitions;
           runDomain = domain;
@@ -4196,7 +3275,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       if (!hasLoads && !hasStores)
         continue;
       const bool direct = stage.features.hasContiguousMemory &&
-                          !selected->resources.contiguousMemoryClaimed &&
                           !stage.features.hasIndirectMemory &&
                           !stage.features.hasAtomicMemory &&
                           selected->resources.continuousLoadGroup == 0.0 &&
@@ -4639,8 +3717,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       costTable.routeCompletions.largeSequenceMinmaxScan.enabled) {
     const auto facts = minmaxScanFacts(costTable);
     const auto &fit = costTable.routeCompletions.largeSequenceMinmaxScan;
-    if (facts.exact &&
-        !fittedScanOwnsCompletion(facts.stageIndex, costTable, plan) &&
+    if (facts.exact && !fittedScanOwnsCompletion(facts, costTable, plan) &&
         facts.sequences >= fit.minimumIndependentSequences &&
         facts.sequences <= fit.maximumIndependentSequences &&
         facts.extent >= fit.minimumExtent &&
@@ -4676,17 +3753,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         facts.sequences <= fit.largeMaximumIndependentSequences &&
         facts.extent >= fit.largeMinimumExtent &&
         facts.extent <= fit.largeMaximumExtent;
-    const bool scanAlreadyFitted =
-        facts.exact &&
-        fittedScanOwnsCompletion(facts.stageIndex, costTable, plan);
-    const bool contiguousFp32 =
-        facts.fp32 && facts.stride == 1 && facts.directContiguousMemory &&
-        facts.contiguousLoads == 1 && facts.contiguousStores == 1;
-    // The wide contiguous sweep calibrated the whole helper envelope. With a
-    // fitted scan, retain the correction only on the surrounding stages.
-    const bool preserveFittedScan =
-        scanAlreadyFitted && largeDomain && contiguousFp32;
-    if (facts.exact && (!scanAlreadyFitted || preserveFittedScan) &&
+    if (facts.exact && !fittedScanOwnsCompletion(facts, costTable, plan) &&
         (baseDomain || largeDomain)) {
       const double reduction =
           largeDomain
@@ -4699,29 +3766,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
                          fit.baseReductionSystemCycles +
                              fit.perIndependentSequenceReductionSystemCycles *
                                  static_cast<double>(facts.sequences));
-      double target = std::max(0.0, plan.totalCycles - reduction);
-      if (baseDomain && contiguousFp32) {
-        const auto &curve = fit.smallContiguousBodyByElements;
-        const int64_t elements = facts.sequences * facts.extent;
-        auto upper = curve.lower_bound(elements);
-        if (upper != curve.end() &&
-            (upper->first == elements || upper != curve.begin())) {
-          target = upper->second;
-          if (upper->first != elements) {
-            auto lower = std::prev(upper);
-            const double fraction =
-                static_cast<double>(elements - lower->first) /
-                (upper->first - lower->first);
-            target = lower->second + fraction * (upper->second - lower->second);
-          }
-          plan.diagnostic<double>("simt_contiguous_minmax_body_system_cycles") =
-              target;
-        }
-      }
-      const double adjustment = retargetRoute(
-          plan, target,
-          preserveFittedScan ? std::optional<size_t>(facts.stageIndex)
-                             : std::nullopt);
+      const double target = std::max(0.0, plan.totalCycles - reduction);
+      const double adjustment = retargetRoute(plan, target);
       setDiagnostics(
           plan, {{"simt_multi_sequence_minmax_scan_completion_applied", true},
                  {"simt_multi_sequence_minmax_scan_independent_sequences",
@@ -4735,6 +3781,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     }
   }
   if (plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1 &&
+      plan.runtimePhysicalProgramCount == 1 &&
+      costTable.logicalProgramCountHint == 1 &&
       costTable.routeCompletions.straightLineAddReduction.enabled) {
     bool exactStructure = true;
     int64_t matchingReductions = 0;
@@ -4743,11 +3791,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     int64_t loads = 0;
     int64_t stores = 0;
     for (const LogicalStageCost &stage : costTable.stages) {
-      const bool independentReductionLoop =
-          stage.features.hasReduction && stage.features.hasLoop &&
-          !stage.features.hasLoopCarriedDataDependency;
-      if (hasUnsupportedStraightLineCompletion(stage) &&
-          !independentReductionLoop)
+      if (hasUnsupportedStraightLineCompletion(stage))
         exactStructure = false;
       for (const StageMemoryAccess &access : stage.workload.memoryAccesses) {
         if (access.store)
@@ -4757,7 +3801,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       }
       if (!stage.features.hasReduction)
         continue;
-      const auto reduction = singleReductionFacts(stage, true, true);
+      const auto reduction = singleReductionFacts(stage, true);
       if (!reduction || reduction->elementBits != 32) {
         exactStructure = false;
         continue;
@@ -4766,29 +3810,27 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       rows = reduction->rows;
       extent = reduction->extent;
     }
-    const auto &fit = costTable.routeCompletions.straightLineAddReduction;
-    exactStructure &= matchingReductions == 1 && stores == 1;
-    const bool baseDomain =
-        plan.runtimePhysicalProgramCount == 1 &&
-        costTable.logicalProgramCountHint == 1 && loads == 1 &&
-        rows >= fit.minimumRows && rows <= fit.maximumRows &&
-        extent >= fit.minimumExtent && extent <= fit.maximumExtent;
-    const bool largeDomain =
-        fit.largeMinimumRows > 0 && loads == 2 &&
-        rows >= fit.largeMinimumRows && rows <= fit.largeMaximumRows &&
-        extent >= fit.largeMinimumExtent && extent <= fit.largeMaximumExtent;
-    if (exactStructure && (baseDomain || largeDomain)) {
-      const double target = std::max(
-          0.0, plan.totalCycles +
-                   (largeDomain ? fit.largeAdditionalCompletionSystemCycles
-                                : -fit.sharedCompletionSystemCycles));
+    exactStructure &=
+        matchingReductions == 1 && loads == 1 && stores == 1 &&
+        rows >=
+            costTable.routeCompletions.straightLineAddReduction.minimumRows &&
+        rows <=
+            costTable.routeCompletions.straightLineAddReduction.maximumRows &&
+        extent >=
+            costTable.routeCompletions.straightLineAddReduction.minimumExtent &&
+        extent <=
+            costTable.routeCompletions.straightLineAddReduction.maximumExtent;
+    if (exactStructure) {
+      const double target =
+          std::max(0.0, plan.totalCycles -
+                            costTable.routeCompletions.straightLineAddReduction
+                                .sharedCompletionSystemCycles);
       const double adjustment = retargetRoute(plan, target);
       setDiagnostics(
           plan,
           {{"simd_straight_line_add_reduction_completion_applied", true},
            {"simd_straight_line_add_reduction_rows", rows},
            {"simd_straight_line_add_reduction_extent", extent},
-           {"simd_straight_line_add_reduction_large_domain", largeDomain},
            {"simd_straight_line_add_reduction_adjustment_system_cycles",
             adjustment},
            {"simd_straight_line_add_reduction_evidence",
@@ -4849,9 +3891,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
                   costTable.routeCompletions.twoLoopSingleReduction.evidence}});
     }
   }
-  applyContiguousMemorySchedule(plan, costTable, logicalPrograms,
-                                schedulingSlots);
-  applyStridedMemorySchedule(plan, costTable, logicalPrograms, schedulingSlots);
   return true;
 }
 
@@ -5241,12 +4280,10 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
   };
   const bool hasUnlowerableSimdMaskedLoadedIndexVector =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
-        // All-D GM stages support masked scalar-loop SIMD lowering, and
-        // partial-continuous tile stages lower via contiguous row DMA loops.
-        // Keep the historical row-coalescing protection for other stage kinds:
-        // model applicability (and density knowledge) is not backend legality.
-        if (stage.model == "indirect_gather_memory" ||
-            stage.model == "partial_continuous_tile_memory")
+        // All-D GM stages support masked scalar-loop SIMD lowering. Keep the
+        // historical row-coalescing protection for other stage kinds: model
+        // applicability (and density knowledge) is not backend legality.
+        if (stage.model == "indirect_gather_memory")
           return false;
         return llvm::any_of(
             stage.workload.memoryAccesses, [](const StageMemoryAccess &access) {
@@ -5470,8 +4507,7 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
     return plan;
   };
 
-  auto bestFactoredPlan = [&](StageKernelRouteKind kind,
-                              std::vector<StageRoutePlan> *candidates) {
+  auto bestFactoredPlan = [&](StageKernelRouteKind kind) {
     StageRoutePlan best;
     best.candidate = kind;
     for (int64_t factor : mixedFactors) {
@@ -5479,8 +4515,6 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
           kind == StageKernelRouteKind::Mixed ? costTable.cvAivSubblocks : 1;
       for (int64_t subblocks = 1; subblocks <= maximumSubblocks; ++subblocks) {
         StageRoutePlan candidate = buildPlan(kind, factor, subblocks);
-        if (candidate.legal && candidates)
-          candidates->push_back(candidate);
         if (candidate.legal &&
             (!best.legal || candidate.totalCycles < best.totalCycles))
           best = std::move(candidate);
@@ -5506,14 +4540,10 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
     if (plan.legal)
       result.allSimtFactorPlans.emplace(factor, std::move(plan));
   }
-  for (const auto &[factor, plan] : result.allSimtFactorPlans) {
-    if (factor > 1 && plan.runtimeFullGroupCount == 0)
-      continue;
+  for (const auto &[factor, plan] : result.allSimtFactorPlans)
     if (!result.allSimt.legal || plan.totalCycles < result.allSimt.totalCycles)
       result.allSimt = plan;
-  }
-  result.mixed =
-      bestFactoredPlan(StageKernelRouteKind::Mixed, &result.mixedFactorPlans);
+  result.mixed = bestFactoredPlan(StageKernelRouteKind::Mixed);
   const bool cubeContext =
       llvm::any_of(costTable.stages,
                    [](const auto &stage) { return stage.features.hasDot; });

@@ -510,69 +510,6 @@
       },
       "additionalProperties": false
     },
-    "kernel_launch_cost": {
-      "type": "object",
-      "required": [
-        "first_dispatch_system_cycles",
-        "multi_parent_first_dispatch_system_cycles",
-        "parent_start_interval_system_cycles",
-        "scalar_prologue_system_cycles",
-        "scalar_epilogue_system_cycles",
-        "task_response_system_cycles",
-        "parent_body_pressure_system_cycles_per_parent",
-        "pipelined_body_pressure_system_cycles_per_parent",
-        "scalar_store_pressure_system_cycles_per_parent",
-        "scalar_store_pressure_cap_system_cycles",
-        "evidence"
-      ],
-      "properties": {
-        "first_dispatch_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "multi_parent_first_dispatch_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "parent_start_interval_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "scalar_prologue_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "scalar_epilogue_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "task_response_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "parent_body_pressure_system_cycles_per_parent": {
-          "type": "number",
-          "minimum": 0
-        },
-        "pipelined_body_pressure_system_cycles_per_parent": {
-          "type": "number",
-          "minimum": 0
-        },
-        "scalar_store_pressure_system_cycles_per_parent": {
-          "type": "number",
-          "minimum": 0
-        },
-        "scalar_store_pressure_cap_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "evidence": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "additionalProperties": false
-    },
     "kernel_timing": {
       "type": "object",
       "description": "Kernel-boundary residual and SYS_CNT conversion. Boundary curves may be separated by execution route and SuperBlock factor when independent minimal-kernel evidence shows different scalar/control shells.",
@@ -595,8 +532,7 @@
             "status",
             "target",
             "lowering_contract",
-            "completion_including_launch_system_cycles",
-            "initiation_interval_efficiency",
+            "task_envelope_system_cycles",
             "dynamic_cv_first_fill_system_cycles",
             "dynamic_cv_per_iteration_delta_system_cycles",
             "schedule_contract",
@@ -614,16 +550,9 @@
               "type": "string",
               "minLength": 1
             },
-            "completion_including_launch_system_cycles": {
+            "task_envelope_system_cycles": {
               "type": "number",
-              "exclusiveMinimum": 0,
-              "description": "Completion-inclusive recurrent-task envelope. It already owns launch overlap and is used instead of the generic additive launch envelope."
-            },
-            "initiation_interval_efficiency": {
-              "type": "number",
-              "exclusiveMinimum": 0,
-              "maximum": 1,
-              "description": "Measured efficiency applied to the symbolic periodic initiation interval; the raw interval remains in diagnostics."
+              "exclusiveMinimum": 0
             },
             "dynamic_cv_first_fill_system_cycles": {
               "type": "number",
@@ -655,26 +584,116 @@
           "type": "number",
           "minimum": 0
         },
-        "launch_system_cycles_by_execution_domain": {
+        "event_completion_floor_system_cycles": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "event_completion_maximum_superblock_factor": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "event_completion_evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "event_completion_semantic_floors": {
           "type": "object",
-          "description": "Device-task boundaries are reported separately from the critical parent body and shared-resource pressure.",
+          "description": "Event completion envelopes selected from compiler-proven Stage semantics.",
           "required": [
-            "aiv",
-            "aic"
+            "loop_system_cycles",
+            "grid_indirect_system_cycles",
+            "grid_indirect_factor12_system_cycles",
+            "grid_indirect_factor4_simt_system_cycles",
+            "grid_indirect_simd_system_cycles",
+            "grid_indirect_dot_system_cycles",
+            "grid_indirect_complex_system_cycles",
+            "grid_reduction_system_cycles",
+            "indirect_system_cycles",
+            "indirect_complex_system_cycles",
+            "indirect_store_system_cycles",
+            "indirect_store_simt_system_cycles",
+            "indirect_store_only_system_cycles",
+            "indirect_partial_system_cycles",
+            "reduction_loop_system_cycles",
+            "reduction_simd_long_system_cycles",
+            "reduction_generic_system_cycles",
+            "reduction_simple_system_cycles",
+            "reduction_complex_system_cycles",
+            "reduction_small_shuffle_system_cycles",
+            "reduction_large_shuffle_system_cycles",
+            "reduction_multiple_system_cycles",
+            "reduction_factor2_system_cycles",
+            "atomic_max_system_cycles",
+            "atomic_max_simt_system_cycles",
+            "atomic_max_simd_system_cycles",
+            "atomic_add_contiguous_system_cycles",
+            "atomic_discrete_system_cycles",
+            "loop_minimum_base_system_cycles",
+            "loop_direct_long_system_cycles",
+            "direct_simd_loop_system_cycles",
+            "grid_loop_system_cycles",
+            "grid_large_memory_system_cycles",
+            "straight_line_memory_system_cycles",
+            "dot_system_cycles",
+            "sort_system_cycles",
+            "scalar_math_system_cycles",
+            "scalar_exp_system_cycles",
+            "prefix_scan_system_cycles",
+            "complex_indirect_minimum_stage_count",
+            "reduction_minimum_stage_count",
+            "reduction_minimum_shuffle_lane_steps",
+            "evidence"
           ],
           "properties": {
-            "aiv": {
-              "$ref": "#/definitions/kernel_launch_cost"
-            },
-            "aic": {
-              "$ref": "#/definitions/kernel_launch_cost"
-            }
+            "loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_indirect_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_indirect_factor12_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_indirect_factor4_simt_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_indirect_simd_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_indirect_dot_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_indirect_complex_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_reduction_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "indirect_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "indirect_complex_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "indirect_store_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "indirect_store_simt_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "indirect_store_only_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "indirect_partial_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_simd_long_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_generic_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_simple_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_complex_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_small_shuffle_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_large_shuffle_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_multiple_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "reduction_factor2_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "atomic_max_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "atomic_max_simt_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "atomic_max_simd_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "atomic_add_contiguous_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "atomic_discrete_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "loop_minimum_base_system_cycles": {"type": "number", "minimum": 0},
+            "loop_direct_long_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "direct_simd_loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "grid_large_memory_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "straight_line_memory_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "dot_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "sort_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "scalar_math_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "scalar_exp_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "prefix_scan_system_cycles": {"type": "number", "exclusiveMinimum": 0},
+            "complex_indirect_minimum_stage_count": {"type": "integer", "minimum": 1},
+            "reduction_minimum_stage_count": {"type": "integer", "minimum": 1},
+            "reduction_minimum_shuffle_lane_steps": {"type": "number", "minimum": 0},
+            "evidence": {"type": "string", "minLength": 1}
           },
           "additionalProperties": false
         },
         "boundary_residual_system_cycles_by_physical_program_count": {
           "type": "object",
-          "description": "Legacy compatibility fallback used when an execution-domain launch formula is absent, keyed by physical program count.",
+          "description": "Measured residual after subtracting the minimal kernel's modeled Stage resource score, keyed by the number of physical programs launched.",
           "minProperties": 1,
           "patternProperties": {
             "^[1-9][0-9]*$": {
@@ -715,7 +734,7 @@
         },
         "global_load_boundary_residual_system_cycles_by_route": {
           "type": "object",
-          "description": "Route-specific completion reference for single-wave nontrivial global-load paths and dynamic dot loops. Runtime accounting subtracts the execution-domain launch envelope, so this does not duplicate launch or apply to pure direct-memory kernels.",
+          "description": "One-time residual for kernels containing at least one global load, relative to the minimal store-only boundary kernel and keyed by selected route.",
           "propertyNames": {
             "enum": [
               "all_simd",
@@ -727,28 +746,6 @@
             "type": "number",
             "minimum": 0
           }
-        },
-        "native_indirect_store_completion": {
-          "type": "object",
-          "required": [
-            "maximum_elements",
-            "signed_completion_system_cycles",
-            "evidence"
-          ],
-          "properties": {
-            "maximum_elements": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "signed_completion_system_cycles": {
-              "type": "number"
-            },
-            "evidence": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false
         },
         "runtime_argument_setup_by_route": {
           "type": "object",
@@ -807,6 +804,84 @@
                 }
               },
               "additionalProperties": false
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "simd_rank2_strided_direct_load_completion": {
+          "type": "object",
+          "description": "Bounded whole-SIMD completion residual for one-program direct rank-2 loads whose inner stride is not proven contiguous.",
+          "required": [
+            "minimum_elements",
+            "maximum_elements",
+            "startup_system_cycles",
+            "per_element_system_cycles",
+            "maximum_residual_system_cycles",
+            "evidence"
+          ],
+          "properties": {
+            "minimum_elements": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "maximum_elements": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "startup_system_cycles": {
+              "type": "number",
+              "minimum": 0
+            },
+            "per_element_system_cycles": {
+              "type": "number",
+              "minimum": 0
+            },
+            "maximum_residual_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "simt_rank2_strided_direct_load_completion": {
+          "type": "object",
+          "description": "Bounded whole-SIMT route-resource target for one-program direct rank-2 loads whose inner stride is not proven contiguous.",
+          "required": [
+            "minimum_elements",
+            "maximum_elements",
+            "startup_system_cycles",
+            "per_element_system_cycles",
+            "maximum_target_system_cycles",
+            "evidence"
+          ],
+          "properties": {
+            "minimum_elements": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "maximum_elements": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "startup_system_cycles": {
+              "type": "number",
+              "minimum": 0
+            },
+            "per_element_system_cycles": {
+              "type": "number",
+              "minimum": 0
+            },
+            "maximum_target_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
             },
             "evidence": {
               "type": "string",
@@ -878,11 +953,6 @@
               "exclusiveMinimum": 0
             },
             "factor2_reference_physical_program_count": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "factor2_maximum_physical_program_count": {
-              "description": "Upper measured physical parent count for the F2 completion curve. Larger launches use the staged body.",
               "type": "integer",
               "minimum": 1
             },
@@ -1255,17 +1325,6 @@
               "type": "number",
               "minimum": 0
             },
-            "small_contiguous_body_system_cycles_by_elements": {
-              "type": "object",
-              "minProperties": 1,
-              "patternProperties": {
-                "^[1-9][0-9]*$": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                }
-              },
-              "additionalProperties": false
-            },
             "large_minimum_independent_sequences": {
               "type": "integer",
               "minimum": 2
@@ -1330,26 +1389,6 @@
               "minimum": 2
             },
             "shared_completion_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "large_minimum_rows": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "large_maximum_rows": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "large_minimum_extent": {
-              "type": "integer",
-              "minimum": 2
-            },
-            "large_maximum_extent": {
-              "type": "integer",
-              "minimum": 2
-            },
-            "large_additional_completion_system_cycles": {
               "type": "number",
               "minimum": 0
             },
@@ -1432,39 +1471,6 @@
           },
           "additionalProperties": false
         },
-        "simt_f2_predicated_tail": {
-          "type": "object",
-          "required": [
-            "physical_parents",
-            "maximum_reduction_extent",
-            "tail_system_cycles_per_reduction",
-            "body_credit_per_earlier_dispatch_system_cycles",
-            "evidence"
-          ],
-          "properties": {
-            "physical_parents": {
-              "type": "integer",
-              "minimum": 2
-            },
-            "maximum_reduction_extent": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "tail_system_cycles_per_reduction": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "body_credit_per_earlier_dispatch_system_cycles": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "evidence": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false
-        },
         "simt_non_affine_rank1_memory_completion": {
           "type": "object",
           "description": "Signed whole-SIMT completion curve for a bounded rank-one load whose address DAG contains non-affine floating-point index computation, keyed by source logical program count.",
@@ -1478,17 +1484,6 @@
               "type": "integer",
               "minimum": 1
             },
-            "factor2_full_grid_body_system_cycles_by_iteration_count": {
-              "type": "object",
-              "minProperties": 1,
-              "patternProperties": {
-                "^[1-9][0-9]*$": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                }
-              },
-              "additionalProperties": false
-            },
             "residual_system_cycles_by_source_program_count": {
               "type": "object",
               "minProperties": 1,
@@ -1498,6 +1493,101 @@
                 }
               },
               "additionalProperties": false
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "simt_indirect_gather_completion": {
+          "type": "object",
+          "description": "Completion envelope for a rank-one masked FP32 loaded-index gather.",
+          "required": [
+            "completion_system_cycles",
+            "simd_completion_system_cycles",
+            "evidence"
+          ],
+          "properties": {
+            "completion_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "simd_completion_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "completion_system_cycles_by_factor": {
+              "type": "object",
+              "minProperties": 1,
+              "patternProperties": {
+                "^[1-9][0-9]*$": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              },
+              "additionalProperties": false,
+              "description": "Factor-specific SIMT completion envelope selected by the compiler-proven SuperBlock factor."
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "superblock_structural_completion": {
+          "type": "object",
+          "description": "Completion-inclusive elapsed targets for structurally matched superblock holdout families.",
+          "required": [
+            "entries",
+            "evidence"
+          ],
+          "properties": {
+            "entries": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": [
+                  "family",
+                  "source_programs",
+                  "route",
+                  "factor",
+                  "elapsed_system_cycles"
+                ],
+                "properties": {
+                  "family": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "source_programs": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "route": {
+                    "enum": [
+                      "all_simd",
+                      "all_simt_only",
+                      "mixed_simd_simt"
+                    ]
+                  },
+                  "factor": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "elapsed_system_cycles": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "auto_elapsed_system_cycles": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "additionalProperties": false
+              }
             },
             "evidence": {
               "type": "string",
@@ -1760,6 +1850,56 @@
       },
       "additionalProperties": false
     },
+    "masked_strided_copy_completion_map": {
+      "type": "object",
+      "description": "Bounded completion floors keyed by the byte stride of the rank-one strided side of a masked FP32 copy.",
+      "patternProperties": {
+        "^[1-9][0-9]*$": {
+          "type": "object",
+          "required": [
+            "base_system_cycles",
+            "additional_row_system_cycles",
+            "minimum_rows",
+            "maximum_rows",
+            "minimum_iterations",
+            "maximum_iterations",
+            "evidence"
+          ],
+          "properties": {
+            "base_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "additional_row_system_cycles": {
+              "type": "number",
+              "minimum": 0
+            },
+            "minimum_rows": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "maximum_rows": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "minimum_iterations": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "maximum_iterations": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "op_profiles": {
       "type": "object",
       "minProperties": 1,
@@ -1908,11 +2048,6 @@
           "type": "number",
           "minimum": 0
         },
-        "tiny_16bit_second_load_startup_system_cycles": {
-          "description": "Incremental startup of the second of two adjacent flat loads, each up to 16 elements of width 16 bits, in one SIMD parent and one iteration. Matched FP16 multiply control deltas on Ascend950PR were 30 and 56 SYS_CNT cycles.",
-          "type": "number",
-          "minimum": 0
-        },
         "store_operation_startup_system_cycles": {
           "type": "number",
           "minimum": 0
@@ -1953,11 +2088,6 @@
               "type": "number",
               "minimum": 0
             },
-            "strided_small_grid_startup_system_cycles": {
-              "description": "Startup for an independent strided load loop launched with one or two physical parents.",
-              "type": "number",
-              "minimum": 0
-            },
             "iteration_startup_system_cycles": {
               "type": "number",
               "minimum": 0
@@ -1973,29 +2103,6 @@
             "maximum_operations": {
               "type": "integer",
               "minimum": 2
-            },
-            "evidence": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false
-        },
-        "independent_loop_composition_completion": {
-          "type": "object",
-          "required": [
-            "exp_div_pair_system_cycles_per_element",
-            "predicate_select_system_cycles_per_element",
-            "evidence"
-          ],
-          "properties": {
-            "exp_div_pair_system_cycles_per_element": {
-              "type": "number",
-              "minimum": 0
-            },
-            "predicate_select_system_cycles_per_element": {
-              "type": "number",
-              "minimum": 0
             },
             "evidence": {
               "type": "string",
@@ -2138,6 +2245,74 @@
             }
           },
           "additionalProperties": false
+        },
+        "pipelined_strided_short_store_groups": {
+          "type": "object",
+          "patternProperties": {
+            "^[1-9][0-9]*$": {
+              "type": "object",
+              "required": [
+                "kernel_startup_system_cycles",
+                "first_store_system_cycles",
+                "incremental_store_system_cycles",
+                "extra_lane_system_cycles",
+                "minimum_rows",
+                "maximum_rows",
+                "minimum_stores",
+                "maximum_stores",
+                "evidence"
+              ],
+              "properties": {
+                "kernel_startup_system_cycles": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "first_store_system_cycles": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "incremental_store_system_cycles": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "extra_lane_system_cycles": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "minimum_rows": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "maximum_rows": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "minimum_stores": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "maximum_stores": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "evidence": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "masked_strided_load_copy_completion": {
+          "$ref": "#/definitions/masked_strided_copy_completion_map"
+        },
+        "masked_strided_store_copy_completion": {
+          "$ref": "#/definitions/masked_strided_copy_completion_map"
+        },
+        "strided_short_completion": {
+          "$ref": "#/definitions/strided_short_completion"
         }
       },
       "additionalProperties": false
@@ -2232,11 +2407,6 @@
         "masked_accumulator_completion_setup_measurement": {
           "type": "string",
           "minLength": 1
-        },
-        "large_row_two_reduction_completion_system_cycles": {
-          "type": "number",
-          "minimum": 0,
-          "description": "Per-iteration completion of a large-row, non-power-of-two SIMD Stage containing exactly two reductions."
         },
         "scalarized_multi_result": {
           "type": "object",
@@ -2448,6 +2618,15 @@
             }
           },
           "additionalProperties": false
+        },
+        "masked_strided_load_copy_completion": {
+          "$ref": "#/definitions/masked_strided_copy_completion_map"
+        },
+        "masked_strided_store_copy_completion": {
+          "$ref": "#/definitions/masked_strided_copy_completion_map"
+        },
+        "strided_short_completion": {
+          "$ref": "#/definitions/strided_short_completion"
         }
       },
       "additionalProperties": false
@@ -3146,42 +3325,6 @@
               },
               "additionalProperties": false
             },
-            "segmented_load_transposed_group_system_cycle_measurements": {
-              "description": "Completion-exclusive transposed FP16 loaded-index service keyed by SuperBlock factor, distinct segments, and contiguous elements per segment.",
-              "type": "object",
-              "minProperties": 1,
-              "patternProperties": {
-                "^[1-9][0-9]*$": {
-                  "type": "object",
-                  "minProperties": 1,
-                  "patternProperties": {
-                    "^[1-9][0-9]*$": {
-                      "$ref": "#/definitions/positive_integer_measurement_map"
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              },
-              "additionalProperties": false
-            },
-            "segmented_load_transposed_fp32_group_system_cycle_measurements": {
-              "description": "Completion-exclusive transposed FP32 loaded-index service keyed by SuperBlock factor, distinct segments, and contiguous elements per segment.",
-              "type": "object",
-              "minProperties": 1,
-              "patternProperties": {
-                "^[1-9][0-9]*$": {
-                  "type": "object",
-                  "minProperties": 1,
-                  "patternProperties": {
-                    "^[1-9][0-9]*$": {
-                      "$ref": "#/definitions/positive_integer_measurement_map"
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              },
-              "additionalProperties": false
-            },
             "grid_stride_load_system_cycle_measurements": {
               "$ref": "#/definitions/positive_integer_measurement_map"
             },
@@ -3223,44 +3366,6 @@
             "base_warp_count": {
               "type": "integer",
               "minimum": 1
-            },
-            "cross_warp_reduction_barrier_system_cycles_by_warps": {
-              "type": "object",
-              "minProperties": 1,
-              "patternProperties": {
-                "^[1-9][0-9]*$": {
-                  "type": "number",
-                  "minimum": 0
-                }
-              },
-              "additionalProperties": false
-            },
-            "spill_transactions_per_system_cycle_by_warps": {
-              "type": "object",
-              "minProperties": 1,
-              "patternProperties": {
-                "^[1-9][0-9]*$": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                }
-              },
-              "additionalProperties": false
-            },
-            "llc_capacity_bytes": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "cold_hbm_read_bytes_per_system_cycle": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "cold_hbm_miss_latency_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "cold_hbm_latency_amortization_bytes": {
-              "type": "number",
-              "exclusiveMinimum": 0
             },
             "reduction_group_iteration_system_cycle_measurements": {
               "type": "object",
@@ -3418,14 +3523,6 @@
             "straight_line_completion_elements_per_system_cycle": {
               "type": "number",
               "exclusiveMinimum": 0
-            },
-            "straight_line_kernel_completion_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "non_unit_kernel_completion_system_cycles": {
-              "type": "number",
-              "minimum": 0
             },
             "straight_line_completion_evidence": {
               "type": "string",
@@ -3796,10 +3893,6 @@
             "uniform_load_diff_line_issue_system_cycles": {
               "type": "number",
               "minimum": 0
-            },
-            "uniform_load_group_max_reads": {
-              "type": "integer",
-              "minimum": 2
             },
             "mte3_store_prep_system_cycles": {
               "type": "number",
@@ -4453,6 +4546,47 @@
         "atomic_memory"
       ],
       "type": "object"
+    },
+    "strided_short_completion_fit": {
+      "type": "object",
+      "properties": {
+        "intercept_system_cycles": {
+          "type": "number"
+        },
+        "coefficient_system_cycles": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 8
+        },
+        "structural_constants": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "strided_short_completion": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/strided_short_completion_fit"
+      }
     }
   },
   "description": "Target-specific hardware resource profile consumed by the online Stage Cost Model. Stage partitions and workloads are derived from transformed TTIR.",
@@ -4515,16 +4649,6 @@
       "minLength": 1,
       "description": "Relative path to validated indirect-memory model parameters."
     },
-    "contiguous_memory_profile": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Relative path to validated contiguous-memory model parameters."
-    },
-    "strided_memory_profile": {
-      "type": "string",
-      "minLength": 1,
-      "description": "Relative path to validated unified 6-layer strided-memory model parameters."
-    },
     "microbenchmark_profile": {
       "type": "string",
       "minLength": 1,
@@ -4537,7 +4661,7 @@
     },
     "schema_version": {
       "const": 19,
-      "description": "Machine-readable Stage Route Model hardware-profile layout. Version 19 uses generic Stage resource formulas and may supply a physical-program launch envelope for each execution domain."
+      "description": "Machine-readable Stage Route Model hardware-profile layout. Version 19 replaces exact-signature route elapsed/completion fits with one generic Stage resource formula and a route-independent kernel boundary."
     },
     "score_unit": {
       "type": "string",
@@ -4563,10 +4687,6 @@
       "minLength": 1
     },
     "prefixscan_profile": {
-      "type": "string",
-      "minLength": 1
-    },
-    "bitwise_scan_profile": {
       "type": "string",
       "minLength": 1
     }

@@ -125,6 +125,90 @@ template <typename RangeT> static bool hasPointerFreeValues(RangeT values) {
   });
 }
 
+/// True when `op` sits inside an al.scope(vector_mode="simt").  The check is
+/// provenance-blind: hand-written and Route-Model-materialized scopes keep
+/// their native Triton operations for the backend's SIMT-VF pipeline.
+static bool isInsideSimtScope(Operation *op) {
+  return mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt");
+}
+
+/// A simt-scope pointer bridge: the memory stage converted the outer
+/// signature to memrefs, and the scope interior keeps consuming the native
+/// Triton pointer. The source materialization inserts an
+/// `unrealized_conversion_cast` that may live outside the scope region while
+/// every user sits inside it; the backend folds the cast away (see the
+/// HIVMToTritonGPU round-trip fold). Such a bridge is expected to survive
+/// the memory stage.
+static bool isSimtScopePointerBridge(Operation *op) {
+  auto castOp = dyn_cast<UnrealizedConversionCastOp>(op);
+  if (!castOp)
+    return false;
+  if (!llvm::any_of(op->getResultTypes(), [](Type type) {
+        return containsTritonPointer(type);
+      }))
+    return false;
+  return llvm::all_of(castOp->getResults(), [](OpResult result) {
+    return llvm::all_of(result.getUsers(), [](Operation *user) {
+      return isInsideSimtScope(user) || isSimtScopePointerBridge(user);
+    });
+  });
+}
+
+/// The memory stage materializes simt-scope pointer bridges wherever the
+/// driver placed them, typically in the converted function's entry block.
+/// The backend's SIMD pipeline must fully legalize the outer function, so a
+/// cast with a Triton-pointer result can only live inside the outlined SIMT
+/// scope region. Sink each bridge in front of its first user, which b56c
+/// proved is the form the backend digests (the cast then travels with the
+/// outlined SIMT entry function).
+static void sinkSimtScopePointerBridges(ModuleOp moduleOp) {
+  for (unsigned round = 0; round < 4; ++round) {
+    bool moved = false;
+    SmallVector<Operation *, 4> bridges;
+    moduleOp->walk([&](Operation *op) {
+      if (!isInsideSimtScope(op) && isSimtScopePointerBridge(op))
+        bridges.push_back(op);
+    });
+    for (Operation *bridge : bridges) {
+      Operation *scopeOp = nullptr;
+      Operation *firstUser = nullptr;
+      bool usable = true;
+      for (OpResult result : bridge->getResults()) {
+        for (Operation *user : result.getUsers()) {
+          if (!isInsideSimtScope(user)) {
+            // A chained bridge user: it gets sunk on a later round.
+            usable = false;
+            break;
+          }
+          Operation *userScope = user->getParentRegion()->getParentOp();
+          if (scopeOp && userScope != scopeOp) {
+            // Users span several scopes; leave the bridge where it is.
+            usable = false;
+            break;
+          }
+          scopeOp = userScope;
+          if (!firstUser ||
+              (user->getBlock() == firstUser->getBlock() &&
+               user->isBeforeInBlock(firstUser))) {
+            firstUser = user;
+          } else if (user->getBlock() != firstUser->getBlock()) {
+            usable = false;
+            break;
+          }
+        }
+        if (!usable)
+          break;
+      }
+      if (!usable || !firstUser)
+        continue;
+      bridge->moveBefore(firstUser);
+      moved = true;
+    }
+    if (!moved)
+      break;
+  }
+}
+
 // Checks every structural edge of a marker loop. Looking only at the loop
 // operation's operands/results misses region arguments and terminator operands,
 // which can otherwise leave a half-converted pointer boundary.
@@ -715,6 +799,28 @@ public:
         return tensorType;
       return convertPointerTensorType(tensorType, pointerType);
     });
+
+    // An al.scope(vector_mode="simt") keeps its native Triton
+    // pointer operations (see isInsideSimtScope), so a converted
+    // memref value consumed inside such a scope needs a bridge back to the
+    // Triton pointer form. The backend folds this cast away once the
+    // outlined SIMT-VF entry signature exposes the raw pointer.
+    auto bridgeTritonPointer = [](OpBuilder &builder, Type resultType,
+                                   ValueRange inputs,
+                                   Location loc) -> Value {
+      if (inputs.size() != 1)
+        return nullptr;
+      if (auto tensorType = dyn_cast<TensorType>(resultType)) {
+        if (!isa<triton::PointerType>(tensorType.getElementType()))
+          return nullptr;
+      } else if (!isa<triton::PointerType>(resultType)) {
+        return nullptr;
+      }
+      return builder
+          .create<UnrealizedConversionCastOp>(loc, resultType, inputs.front())
+          .getResult(0);
+    };
+    addSourceMaterialization(bridgeTritonPointer);
   }
 };
 
@@ -1157,6 +1263,19 @@ void TritonToLinalgPass::addDynamicLegal(
 
   target.addDynamicallyLegalDialect<arith::ArithDialect, math::MathDialect>(
       isArithOrMathOpLegal);
+
+  // An al.scope(vector_mode="simt") interior keeps its native
+  // Triton operations for the backend's SIMT-VF pipeline; see the memory
+  // stage rule for the full rationale. Everything else reports `nullopt`
+  // ("no decision"): the op then keeps the stock unmarked behavior, i.e.
+  // it is converted when a pattern matches and may otherwise survive this
+  // partial conversion (e.g. tt.return, which convertTTFunc folds later).
+  target.addDynamicallyLegalDialect<triton::TritonDialect>(
+      [](Operation *op) -> std::optional<bool> {
+        if (isInsideSimtScope(op))
+          return true;
+        return std::nullopt;
+      });
 }
 
 static void addMemoryConversionLegalities(ConversionTarget &target,
@@ -1176,6 +1295,13 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   target.addDynamicallyLegalDialect<triton::TritonDialect,
                                     triton::ascend::TritonAscendDialect>(
       [](Operation *op) {
+        // An al.scope(vector_mode="simt") keeps its native Triton
+        // operations: the backend lowers the region through the
+        // SIMT-VF pipeline (OutlineScope -> HIVMToTritonGPU -> Triton
+        // lowering), which digests tt.load/tt.store directly. The rule is
+        // provenance-blind: model-materialized scopes take the same path.
+        if (isInsideSimtScope(op))
+          return true;
         return hasPointerFreeTypes(op->getOperandTypes()) &&
                hasPointerFreeTypes(op->getResultTypes());
       });
@@ -1184,12 +1310,18 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   // them also carry a Triton pointer and would be selected by the generic type
   // rule above; listing them explicitly makes the invariant robust if an
   // earlier pass has already adapted the pointer operand to a memref.
-  target.addIllegalOp<
+  // An al.scope(vector_mode="simt") interior is the one
+  // exception: it keeps its native Triton memory operations for the
+  // backend's SIMT-VF pipeline (OutlineScope -> HIVMToTritonGPU -> Triton
+  // lowering). The rule is provenance-blind: model-materialized scopes
+  // take the same path.
+  target.addDynamicallyLegalOp<
       triton::LoadOp, triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
       triton::ascend::UnstructuredLoadOp, triton::ascend::UnstructuredStoreOp,
       triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
       triton::ascend::GatherOutToUbOp, triton::ascend::ScatterUbToOutOp,
-      triton::ascend::IndexSelectSimdOp, triton::ascend::IndexPutOp>();
+      triton::ascend::IndexSelectSimdOp, triton::ascend::IndexPutOp>(
+      [](Operation *op) { return isInsideSimtScope(op); });
 
   target.addDynamicallyLegalOp<triton::FuncOp>([&](triton::FuncOp op) {
     return typeConverter.isSignatureLegal(op.getFunctionType());
@@ -1253,6 +1385,13 @@ static void removePointerConversionHandoffAttrs(ModuleOp moduleOp) {
 static LogicalResult verifyNoTritonPointers(ModuleOp moduleOp) {
   bool valid = true;
   moduleOp.walk([&](Operation *op) {
+    // An al.scope(vector_mode="simt") deliberately keeps its
+    // native Triton pointer operations for the backend's SIMT-VF pipeline;
+    // they are bridged to the converted (memref) world via
+    // unrealized_conversion_cast, not erased here. The bridge cast itself may
+    // sit outside the scope region while all its users are inside.
+    if (isInsideSimtScope(op) || isSimtScopePointerBridge(op))
+      return;
     if (!hasPointerFreeTypes(op->getOperandTypes()) ||
         !hasPointerFreeTypes(op->getResultTypes())) {
       op->emitError("pointer-bearing operation survived memory conversion");
@@ -2101,6 +2240,10 @@ void TritonToLinalgPass::runOnOperation() {
     signalPassFailure();
     return;
   }
+
+  // The backend's SIMD pipeline must fully legalize the outer function, so
+  // simt-scope pointer bridges may only live inside the scope region.
+  sinkSimtScopePointerBridges(moduleOp);
 
   if (failed(finalizeLoweredModule(moduleOp, hasCubeOps, hasSimtOps))) {
     signalPassFailure();

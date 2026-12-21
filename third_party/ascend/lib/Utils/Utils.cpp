@@ -1361,6 +1361,11 @@ bool checkStructureAnnotated(Operation *op, RewriterBase &rewriter) {
 }
 
 bool isDistributedTypeCustomOp(Operation *op) {
+  // Callers routinely pass operand.getDefiningOp(), which is null for
+  // block arguments. Treat that as "not a distributed custom op" instead of
+  // dereferencing a null operation.
+  if (!op)
+    return false;
   return op->hasAttr("hivm.is_distributed") &&
          (llvm::isa<hivm::CustomOp>(op) || llvm::isa<hivm::CustomMacroOp>(op));
 }

@@ -791,6 +791,15 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   auto axisDiscreteMask = op->hasAttr(ConverterUtils::axisDiscreteMaskAttrName);
   bool runtimeLoopMask = op->hasAttr(ConverterUtils::runtimeLoopMaskAttrName);
 
+  // An al.scope(vector_mode="simt") region is lowered natively: the
+  // backend's SIMT-VF pipeline (OutlineScope -> HIVMToTritonGPU -> Triton
+  // lowering) digests tt.load/tt.store directly, so the interior must keep
+  // its Triton memory ops and no unstructured rewrite may happen here.
+  // The exit is provenance-blind: hand-written and model-materialized
+  // scopes take the same native path.
+  if (scopeForcesSimt)
+    return failure();
+
   if (!ptrType || op->hasAttr(ConverterUtils::discreteAttrName))
     return failure();
   unsigned rank = info.offsets.axes.size();

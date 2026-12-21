@@ -941,10 +941,7 @@ def _selected_npuir_superblock_factor(metadata, opt) -> int:
     effective = metadata.get("auto_simt_effective_kind")
     if (effective in ("all_simd", "mixed_simd_simt")
             or (effective is None and metadata.get("compile_mode") == "simd_simt")):
-        # The process-wide factor owns the surrounding SIMD/AIC scheduling
-        # graph and must stay F1. The selected F2/F4 value is carried on the
-        # scope itself and restored only in its outlined SIMT module.
-        selected = 1
+        selected = opt.superblock_factor or 1
     elif effective == "all_simt_only":
         selected = metadata.get("auto_simt_superblock_factor", opt.superblock_factor)
     else:

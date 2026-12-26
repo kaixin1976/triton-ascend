@@ -5,6 +5,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -450,6 +451,55 @@ collectTriangularSolveScopeOperations(Operation *anchor,
   return result;
 }
 
+static llvm::SmallVector<Operation *, 0>
+collectLoadedIndexMemoryScopeOperations(Operation *anchor,
+                                       Operation *&insertionPoint) {
+  llvm::SmallVector<Operation *, 0> result;
+  insertionPoint = anchor;
+  if (!anchor || !anchor->getBlock() || anchor->getNumOperands() == 0)
+    return {anchor};
+
+  Value ptr = anchor->getOperand(0);
+  auto ptrType = llvm::dyn_cast<RankedTensorType>(ptr.getType());
+  if (!ptrType || !llvm::isa<triton::PointerType>(ptrType.getElementType()))
+    return {anchor};
+
+  llvm::DenseSet<Value> neededValues;
+  neededValues.insert(ptr);
+
+  llvm::SmallVector<Operation *, 8> chain;
+  Operation *cursor = anchor->getPrevNode();
+  while (cursor) {
+    bool needed = llvm::any_of(cursor->getResults(), [&](Value res) {
+      return neededValues.contains(res);
+    });
+    if (!needed)
+      break;
+
+    llvm::StringRef name = cursor->getName().getStringRef();
+    if (name != "tt.addptr" && name != "tt.broadcast" &&
+        name != "tt.expand_dims" && name != "arith.muli" &&
+        name != "arith.addi" && name != "arith.subi" &&
+        name != "arith.index_cast" && name != "arith.extsi")
+      break;
+
+    chain.push_back(cursor);
+    for (Value operand : cursor->getOperands())
+      neededValues.insert(operand);
+    cursor = cursor->getPrevNode();
+  }
+
+  if (chain.empty())
+    return {anchor};
+
+  std::reverse(chain.begin(), chain.end());
+  insertionPoint = chain.front();
+
+  result = std::move(chain);
+  result.push_back(anchor);
+  return result;
+}
+
 static std::optional<SimtAnchorDescriptor>
 analyzeAnchor(Operation *op, bool compileOn91095,
               const llvm::DenseSet<Operation *> &unstructuredMemory) {
@@ -702,8 +752,7 @@ SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
   });
   if (rankTwoLoadedIndexScatter)
     plan.kernelLowerability.allSimtOnly = false;
-  const bool mixedDeniedByPattern =
-      rankTwoLoadedIndexScatter || (loadedIndexLoad && dotOperation);
+  const bool mixedDeniedByPattern = rankTwoLoadedIndexScatter;
   auto memory = collectUnstructuredMemoryOps(module);
   llvm::DenseSet<Operation *> unstructuredMemory(memory.begin(), memory.end());
   llvm::DenseSet<Operation *> operationsInPlannedScope;
@@ -717,6 +766,14 @@ SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
 
     if (descriptor->kind == SimtAnchorKind::TriangularSolveLoop) {
       descriptor->scopeOperations = collectTriangularSolveScopeOperations(
+          op, descriptor->scopeInsertionPoint);
+      if (descriptor->scopeOperations.empty()) {
+        descriptor->materializable = false;
+        descriptor->lowerability.mixed = false;
+      }
+    } else if (descriptor->kind ==
+               SimtAnchorKind::LoadedIndexDependentMemory) {
+      descriptor->scopeOperations = collectLoadedIndexMemoryScopeOperations(
           op, descriptor->scopeInsertionPoint);
       if (descriptor->scopeOperations.empty()) {
         descriptor->materializable = false;

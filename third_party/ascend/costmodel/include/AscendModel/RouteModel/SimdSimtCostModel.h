@@ -71,6 +71,9 @@ struct SimdSimtCostModelOptions {
   /// confirm that a requested DynamicCV transformation actually completed.
   bool dynamicCVPipelineRequested = false;
   unsigned numWarps = 32;
+  /// Pipeline depth selected by the backend (Triton num_stages).  Used only
+  /// by bounded elapsed completions that were calibrated per depth.
+  int64_t numStages = 1;
   bool includeFeaturesInJSON = true;
   /// Full Stage implementation matrices are diagnostic-only.
   bool includeDiagnosticStageDetailsInJSON = true;

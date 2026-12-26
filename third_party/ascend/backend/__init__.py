@@ -155,6 +155,29 @@ def _apply_ascend_patch():
         _jit_module.JITFunction._pack_args = _patched_pack_args
         _jit_module._ascend_runtime_compile_options_patch_applied = True
 
+    if not getattr(_jit_module, "_ascend_grid_program_hint_patch_applied", False):
+        _original_run = _jit_module.JITFunction.run
+
+        def _patched_run(self, *args, **kwargs):
+            grid = kwargs.get("grid")
+            warmup = kwargs.get("warmup", False)
+            if not warmup and grid is not None and "logical_program_count_hint" not in kwargs:
+                try:
+                    from triton.backends.ascend.compiler import AscendBackend
+                    resolved_grid = grid
+                    if callable(grid):
+                        arg_names = [p.name for p in self.params]
+                        resolved_grid = grid(dict(zip(arg_names, args)))
+                    hint_opts = AscendBackend.get_runtime_program_count_hint(resolved_grid, kwargs)
+                    if hint_opts:
+                        kwargs = {**kwargs, **hint_opts}
+                except Exception:
+                    pass
+            return _original_run(self, *args, **kwargs)
+
+        _jit_module.JITFunction.run = _patched_run
+        _jit_module._ascend_grid_program_hint_patch_applied = True
+
 
 from .knobs import install_ascend_knobs as _install_ascend_knobs
 

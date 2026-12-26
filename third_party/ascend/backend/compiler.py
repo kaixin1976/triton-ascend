@@ -875,6 +875,8 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
     # the mix mode is also encoded into metadata['name'] for runtime to distinguish
     metadata["mix_mode"] = re.search(MIX_MODE_REGEX, linalg).group(1)
     metadata["parallel_mode"] = re.search(PARALLEL_MODE_REGEX, linalg).group(1)
+    if metadata.get("parallel_mode") == "mix_simd_simt":
+        metadata["auto_tile_and_bind_subblock"] = False
     if metadata.get("auto_simt_requested_kind") == "mixed_simd_simt":
         applied = metadata["parallel_mode"] == "mix_simd_simt"
         metadata["auto_simt_scope_applied"] = applied
@@ -2331,6 +2333,46 @@ class AscendBackend(BaseBackend):
                 values.append((ttir_argument_index, int(value)))
             ttir_argument_index += 1
         return {"auto_simt_runtime_scalar_values": tuple(values)}
+
+    @staticmethod
+    def get_runtime_program_count_hint(grid, options):
+        """Feed the exact launch program count to the native Route Model.
+
+        Launch dimensions never enter the compiled IR, so without this launch
+        fact the Route Model prices a multi-wave launch as a single program.
+        The runtime resolves the grid before the cache key and passes it
+        here; the returned options become part of the compile cache key, so
+        a launch with a different program count can never reuse a route
+        decision compiled for another count (same contract as
+        ``auto_simt_runtime_scalar_values``).  This is a generic launch fact:
+        no kernel name, argument name, source path or tensor shape is
+        inspected.  An explicit user-supplied hint always wins, and
+        TRITON_ASCEND_AUTO_PROGRAM_HINT=0 keeps the grid-blind behavior
+        reproducible for ablation.
+        """
+        disable = os.environ.get("TRITON_ASCEND_AUTO_PROGRAM_HINT", "1").strip().lower()
+        if disable in ("0", "false", "off", "no"):
+            return {}
+        if options.get("logical_program_count_hint"):
+            return {}
+        compile_mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or options.get("compile_mode")
+        if compile_mode != "simd_simt":
+            return {}
+        mode = options.get("auto_simt_scope_mode") or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE")
+        if _normalize_auto_simt_scope_mode(mode) == "off":
+            return {}
+        try:
+            dims = tuple(int(d) for d in grid[:3])
+        except (TypeError, ValueError):
+            return {}
+        program_count = dims[0]
+        if len(dims) > 1:
+            program_count *= dims[1]
+        if len(dims) > 2:
+            program_count *= dims[2]
+        if program_count <= 0:
+            return {}
+        return {"logical_program_count_hint": program_count}
 
     def parse_options(self, opts) -> Any:
         # TODO: get available targets when building options?

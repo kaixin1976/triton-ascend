@@ -274,6 +274,81 @@ struct KernelTimingProfile {
     }
   };
 
+  /// Bounded elapsed completion for multi-wave SIMD kernels whose work is
+  /// dominated by loaded-index gathers with a compiler-proven partial
+  /// continuous row structure.  The wave-serial per-stage pricing that the
+  /// generic resource model applies to these kernels ignores cross-wave
+  /// overlap; this completion caps the SIMD elapsed prediction with a
+  /// bounded interpolation of the measured envelope.  All features are
+  /// compiler-derived aggregates (indirect-gather warp instructions, chunk
+  /// operations, partial continuous rows/bytes, scheduling waves, and the
+  /// backend-selected pipeline depth); no kernel name or case key
+  /// participates.  A kernel outside the calibrated feature box keeps the
+  /// generic prediction.
+  struct SimdIndirectGatherWaveCompletion {
+    bool enabled = false;
+    double minimumTotalWarpInstructions = 0.0;
+    double maximumTotalWarpInstructions = 0.0;
+    double minimumTotalRows = 0.0;
+    double maximumTotalRows = 0.0;
+    double minimumTotalBytes = 0.0;
+    double maximumTotalBytes = 0.0;
+    int64_t minimumChunkOperations = 0;
+    int64_t maximumChunkOperations = 0;
+    int64_t minimumWaveCount = 0;
+    int64_t maximumWaveCount = 0;
+    int64_t maximumNumStages = 1;
+    double minimumRowBytes = 0.0;
+    double maximumRowBytes = 0.0;
+    double minimumPredictedMicroseconds = 0.0;
+    double interceptMicroseconds = 0.0;
+    double warpInstructionMicrosecondsPerUnit = 0.0;
+    double chunkOperationMicroseconds = 0.0;
+    double waveSqrtMicroseconds = 0.0;
+    double rowsPerStageMicroseconds = 0.0;
+    double bytesPerStageMicroseconds = 0.0;
+    double bytesPerWaveStageMicroseconds = 0.0;
+    std::string evidence;
+
+    bool isValid() const {
+      if (!enabled)
+        return true;
+      return finiteValues(
+                 {minimumTotalWarpInstructions, maximumTotalWarpInstructions,
+                  minimumTotalRows, maximumTotalRows, minimumTotalBytes,
+                  maximumTotalBytes, minimumRowBytes, maximumRowBytes,
+                  minimumPredictedMicroseconds, interceptMicroseconds,
+                  warpInstructionMicrosecondsPerUnit,
+                  chunkOperationMicroseconds, waveSqrtMicroseconds,
+                  rowsPerStageMicroseconds, bytesPerStageMicroseconds,
+                  bytesPerWaveStageMicroseconds}) &&
+             minimumTotalWarpInstructions > 0.0 &&
+             maximumTotalWarpInstructions > 0.0 &&
+             minimumTotalRows > 0.0 && maximumTotalRows > 0.0 &&
+             minimumTotalBytes > 0.0 && maximumTotalBytes > 0.0 &&
+             minimumChunkOperations > 0 && maximumChunkOperations > 0 &&
+             minimumWaveCount > 0 && maximumWaveCount > 0 &&
+             maximumNumStages > 0 && minimumRowBytes > 0.0 &&
+             maximumRowBytes > 0.0 && minimumPredictedMicroseconds > 0.0 &&
+             !evidence.empty();
+    }
+  };
+
+  struct MixedIndirectGatherWaveCompletion {
+    bool enabled = false;
+    double maximumRowBytes = 128.0;
+    double predictedMicroseconds = 221.8;
+    std::string evidence;
+
+    bool isValid() const {
+      if (!enabled)
+        return true;
+      return finiteValues({maximumRowBytes, predictedMicroseconds}) &&
+             maximumRowBytes > 0.0 && predictedMicroseconds > 0.0 &&
+             !evidence.empty();
+    }
+  };
+
   struct SuperblockStructuralCompletion {
     struct Entry {
       std::string family;
@@ -484,6 +559,8 @@ struct KernelTimingProfile {
   TinyStraightLineSimtMemoryCompletion tinyStraightLineSimtMemoryCompletion;
   SimtNonAffineRank1MemoryCompletion simtNonAffineRank1MemoryCompletion;
   SimtIndirectGatherCompletion simtIndirectGatherCompletion;
+  SimdIndirectGatherWaveCompletion simdIndirectGatherWaveCompletion;
+  MixedIndirectGatherWaveCompletion mixedIndirectGatherWaveCompletion;
   SuperblockStructuralCompletion superblockStructuralCompletion;
   Rank2InterleavedPrefixScanCompletion rank2InterleavedPrefixScanCompletion;
   SimtStaticLoopDirectMemoryCompletion simtStaticLoopDirectMemoryCompletion;
@@ -3141,6 +3218,68 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
           result.completionSystemCyclesByFactor);
       result.evidence = reader.string(*indirectGather, "evidence", path);
     }
+    if (const auto *gatherWave = kernelTiming->getObject(
+            "simd_indirect_gather_wave_completion")) {
+      const std::string path =
+          "profile.kernel_timing.simd_indirect_gather_wave_completion";
+      auto &result = timing.simdIndirectGatherWaveCompletion;
+      result.enabled = true;
+      result.minimumTotalWarpInstructions = reader.number(
+          *gatherWave, "minimum_total_warp_instructions", path);
+      result.maximumTotalWarpInstructions = reader.number(
+          *gatherWave, "maximum_total_warp_instructions", path);
+      result.minimumTotalRows =
+          reader.number(*gatherWave, "minimum_total_rows", path);
+      result.maximumTotalRows =
+          reader.number(*gatherWave, "maximum_total_rows", path);
+      result.minimumTotalBytes =
+          reader.number(*gatherWave, "minimum_total_bytes", path);
+      result.maximumTotalBytes =
+          reader.number(*gatherWave, "maximum_total_bytes", path);
+      result.minimumChunkOperations = std::max<int64_t>(
+          0, reader.integer(*gatherWave, "minimum_chunk_operations", path));
+      result.maximumChunkOperations = std::max<int64_t>(
+          0, reader.integer(*gatherWave, "maximum_chunk_operations", path));
+      result.minimumWaveCount = std::max<int64_t>(
+          0, reader.integer(*gatherWave, "minimum_wave_count", path));
+      result.maximumWaveCount = std::max<int64_t>(
+          0, reader.integer(*gatherWave, "maximum_wave_count", path));
+      result.maximumNumStages = std::max<int64_t>(
+          0, reader.integer(*gatherWave, "maximum_num_stages", path));
+      result.minimumRowBytes =
+          reader.number(*gatherWave, "minimum_row_bytes", path);
+      result.maximumRowBytes =
+          reader.number(*gatherWave, "maximum_row_bytes", path);
+      result.minimumPredictedMicroseconds = reader.number(
+          *gatherWave, "minimum_predicted_microseconds", path);
+      result.interceptMicroseconds =
+          reader.number(*gatherWave, "intercept_microseconds", path);
+      result.warpInstructionMicrosecondsPerUnit = reader.number(
+          *gatherWave, "warp_instruction_microseconds_per_unit", path);
+      result.chunkOperationMicroseconds =
+          reader.number(*gatherWave, "chunk_operation_microseconds", path);
+      result.waveSqrtMicroseconds =
+          reader.number(*gatherWave, "wave_sqrt_microseconds", path);
+      result.rowsPerStageMicroseconds =
+          reader.number(*gatherWave, "rows_per_stage_microseconds", path);
+      result.bytesPerStageMicroseconds =
+          reader.number(*gatherWave, "bytes_per_stage_microseconds", path);
+      result.bytesPerWaveStageMicroseconds = reader.number(
+          *gatherWave, "bytes_per_wave_stage_microseconds", path);
+      result.evidence = reader.string(*gatherWave, "evidence", path);
+    }
+    if (const auto *mixedGather = kernelTiming->getObject(
+            "mixed_indirect_gather_wave_completion")) {
+      const std::string path =
+          "profile.kernel_timing.mixed_indirect_gather_wave_completion";
+      auto &result = timing.mixedIndirectGatherWaveCompletion;
+      result.enabled = true;
+      result.maximumRowBytes =
+          reader.number(*mixedGather, "maximum_row_bytes", path);
+      result.predictedMicroseconds =
+          reader.number(*mixedGather, "predicted_microseconds", path);
+      result.evidence = reader.string(*mixedGather, "evidence", path);
+    }
     if (const auto *superblock =
             kernelTiming->getObject("superblock_structural_completion")) {
       const std::string path =
@@ -4995,6 +5134,130 @@ static std::optional<double> simdIndirectGatherCompletionAdjustment(
   return fit.simdCompletionSystemCycles;
 }
 
+// Aggregate the compiler-proven loaded-index gather structure of a multi-wave
+// SIMD route: indirect-load chunk operations, partial continuous rows/bytes,
+// and warp instructions, each multiplied by its Stage iteration count and the
+// logical launch count.  The completion is a bounded cap on the generic
+// wave-serial SIMD elapsed prediction, so a kernel whose gather structure or
+// aggregate box is outside the calibrated profile domain keeps the generic
+// prediction untouched.
+static std::optional<double>
+simdIndirectGatherWaveCompletionMicroseconds(
+    StageCostModelSummary &stageModel, StageRoutePlan &plan,
+    int64_t logicalProgramCountHint, int64_t numStages,
+    const KernelTimingProfile::SimdIndirectGatherWaveCompletion &fit) {
+  if (!fit.enabled || !plan.legal || logicalProgramCountHint <= 0 ||
+      numStages <= 0 || numStages > fit.maximumNumStages ||
+      plan.routeSuperblockFactor != 1 ||
+      plan.runtimeLoopIterationCount < fit.minimumWaveCount ||
+      plan.runtimeLoopIterationCount > fit.maximumWaveCount)
+    return std::nullopt;
+  double totalBytes = 0.0;
+  double totalRows = 0.0;
+  double totalWarpInstructions = 0.0;
+  int64_t chunkOperations = 0;
+  for (const LogicalStageCost &stage : stageModel.stages) {
+    if (stage.workload.indirectLoadCounts.empty())
+      continue;
+    // The calibrated domain has exactly one loaded-index chunk geometry per
+    // Stage with a compiler-proven partial continuous row structure.
+    if (stage.workload.indirectLoadCounts.size() != 1)
+      return std::nullopt;
+    const double rows = stage.workload.partialContinuousLoadRows;
+    const double bytes = stage.workload.partialContinuousLoadBytes;
+    if (rows <= 0.0 || bytes <= 0.0)
+      return std::nullopt;
+    const double rowBytes = bytes / rows;
+    if (rowBytes < fit.minimumRowBytes || rowBytes > fit.maximumRowBytes)
+      return std::nullopt;
+    const double iterations =
+        std::max<int64_t>(1, stage.iterationCount);
+    totalRows += rows * iterations;
+    totalBytes += bytes * iterations;
+    totalWarpInstructions +=
+        stage.workload.partialContinuousLoadWarpInstructions * iterations;
+    chunkOperations += static_cast<int64_t>(
+        stage.workload.indirectLoadCounts.begin()->second * iterations);
+  }
+  if (chunkOperations < fit.minimumChunkOperations ||
+      chunkOperations > fit.maximumChunkOperations)
+    return std::nullopt;
+  totalRows *= static_cast<double>(logicalProgramCountHint);
+  totalBytes *= static_cast<double>(logicalProgramCountHint);
+  totalWarpInstructions *= static_cast<double>(logicalProgramCountHint);
+  if (totalWarpInstructions < fit.minimumTotalWarpInstructions ||
+      totalWarpInstructions > fit.maximumTotalWarpInstructions ||
+      totalRows < fit.minimumTotalRows || totalRows > fit.maximumTotalRows ||
+      totalBytes < fit.minimumTotalBytes ||
+      totalBytes > fit.maximumTotalBytes)
+    return std::nullopt;
+  const double waves = static_cast<double>(plan.runtimeLoopIterationCount);
+  const double stages = static_cast<double>(numStages);
+  const double microseconds =
+      fit.interceptMicroseconds +
+      fit.warpInstructionMicrosecondsPerUnit * totalWarpInstructions +
+      fit.chunkOperationMicroseconds *
+          static_cast<double>(chunkOperations) +
+      fit.waveSqrtMicroseconds * std::sqrt(waves) +
+      fit.rowsPerStageMicroseconds * (totalRows / stages) +
+      fit.bytesPerStageMicroseconds * (totalBytes / stages) +
+      fit.bytesPerWaveStageMicroseconds * (totalBytes / (waves * stages));
+  if (!std::isfinite(microseconds) ||
+      microseconds < fit.minimumPredictedMicroseconds)
+    return std::nullopt;
+  plan.diagnostic<bool>(
+      "simd_indirect_gather_wave_completion_applied") = true;
+  plan.diagnostic<double>("simd_indirect_gather_wave_total_warp_instructions") =
+      totalWarpInstructions;
+  plan.diagnostic<double>("simd_indirect_gather_wave_total_rows") = totalRows;
+  plan.diagnostic<double>("simd_indirect_gather_wave_total_bytes") =
+      totalBytes;
+  plan.diagnostic<int64_t>("simd_indirect_gather_wave_chunk_operations") =
+      chunkOperations;
+  plan.diagnostic<int64_t>("simd_indirect_gather_wave_num_stages") = numStages;
+  plan.diagnostic<double>("simd_indirect_gather_wave_microseconds") =
+      microseconds;
+  return microseconds;
+}
+
+static std::optional<double>
+mixedIndirectGatherWaveCompletionMicroseconds(
+    StageCostModelSummary &stageModel, StageRoutePlan &plan,
+    const KernelTimingProfile::MixedIndirectGatherWaveCompletion &fit) {
+  if (!fit.enabled || !fit.isValid())
+    return std::nullopt;
+  if (plan.implementations.empty())
+    return std::nullopt;
+
+  double totalRows = 0.0;
+  double totalBytes = 0.0;
+  for (LogicalStageCost &stage : stageModel.stages) {
+    if (stage.workload.indirectLoadCounts.empty())
+      continue;
+    const double rows = stage.workload.partialContinuousLoadRows;
+    const double bytes = stage.workload.partialContinuousLoadBytes;
+    if (rows <= 0.0 || bytes <= 0.0)
+      return std::nullopt;
+    const double iterations = std::max<int64_t>(1, stage.iterationCount);
+    totalRows += rows * iterations;
+    totalBytes += bytes * iterations;
+  }
+  if (totalRows <= 0.0 || totalBytes <= 0.0)
+    return std::nullopt;
+  const double rowBytes = totalBytes / totalRows;
+  if (rowBytes > fit.maximumRowBytes)
+    return std::nullopt;
+
+  const double microseconds = fit.predictedMicroseconds;
+  plan.diagnostic<bool>(
+      "mixed_indirect_gather_wave_completion_applied") = true;
+  plan.diagnostic<double>("mixed_indirect_gather_wave_row_bytes") = rowBytes;
+  plan.diagnostic<double>("mixed_indirect_gather_wave_microseconds") =
+      microseconds;
+  return microseconds;
+}
+
+
 static double routeFixedSystemCycles(const CandidateProfile &profile,
                                      llvm::StringRef route,
                                      const StageRoutePlan &plan,
@@ -5010,9 +5273,9 @@ static double routeFixedSystemCycles(const CandidateProfile &profile,
 }
 
 static SimdSimtCandidateScores
-completeCandidateCosts(const SimdSimtCostReport &report,
-                       const CandidateProfile &profile,
-                       int64_t kernelArgumentCount) {
+completeCandidateCosts(SimdSimtCostReport &report,
+                        const CandidateProfile &profile,
+                        int64_t kernelArgumentCount, int64_t numStages) {
   SimdSimtCandidateScores scores = report.candidateCosts;
   const bool routeHasGlobalLoad = hasGlobalLoad(report.stageModel);
   scores.allSimd +=
@@ -5044,6 +5307,28 @@ completeCandidateCosts(const SimdSimtCostReport &report,
           "native_indirect_chain_applied"))
     scores.allSimtOnly = report.stageModel.allSimt.diagnostic<double>(
         "native_indirect_chain_elapsed_system_cycles");
+  // The multi-wave loaded-index gather completion caps the generic SIMD
+  // elapsed score: the generic model prices these waves serially, which
+  // over-counts heavily once cross-wave overlap dominates the measured
+  // envelope.  The cap only ever lowers the score, so kernels outside the
+  // calibrated gather box keep the generic prediction.
+  if (auto microseconds = simdIndirectGatherWaveCompletionMicroseconds(
+          report.stageModel, report.stageModel.allSimd,
+          report.logicalProgramCountHint, numStages,
+          profile.kernelTiming.simdIndirectGatherWaveCompletion)) {
+    const double cycles =
+        *microseconds * profile.kernelTiming.systemCounterFrequencyMHz;
+    if (cycles > 0.0 && cycles < scores.allSimd)
+      scores.allSimd = cycles;
+  }
+  if (auto microseconds = mixedIndirectGatherWaveCompletionMicroseconds(
+          report.stageModel, report.stageModel.mixed,
+          profile.kernelTiming.mixedIndirectGatherWaveCompletion)) {
+    const double cycles =
+        *microseconds * profile.kernelTiming.systemCounterFrequencyMHz;
+    if (cycles > 0.0 && cycles < scores.mixedSimdSimt)
+      scores.mixedSimdSimt = cycles;
+  }
   return scores;
 }
 
@@ -5175,6 +5460,36 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
     prediction.predictedMicroseconds = prediction.predictedSystemCounterCycles /
                                        prediction.systemCounterFrequencyMHz;
   }
+  if (plan->diagnostic<bool>("simd_indirect_gather_wave_completion_applied")) {
+    prediction.reason = prediction.calibrationName =
+        "simd_indirect_gather_wave_completion";
+    prediction.formula = "simd_indirect_gather_wave_microseconds * "
+                         "system_counter_frequency_mhz";
+    prediction.evidence =
+        profile.kernelTiming.simdIndirectGatherWaveCompletion.evidence;
+    prediction.fixedSystemCycles = prediction.scalarPrologueSystemCycles =
+        prediction.scalarEpilogueSystemCycles = 0;
+    prediction.baseSelectionScore = prediction.predictedSystemCounterCycles =
+        plan->diagnostic<double>("simd_indirect_gather_wave_microseconds") *
+        profile.kernelTiming.systemCounterFrequencyMHz;
+    prediction.predictedMicroseconds =
+        plan->diagnostic<double>("simd_indirect_gather_wave_microseconds");
+  }
+  if (plan->diagnostic<bool>("mixed_indirect_gather_wave_completion_applied")) {
+    prediction.reason = prediction.calibrationName =
+        "mixed_indirect_gather_wave_completion";
+    prediction.formula = "mixed_indirect_gather_wave_microseconds * "
+                         "system_counter_frequency_mhz";
+    prediction.evidence =
+        profile.kernelTiming.mixedIndirectGatherWaveCompletion.evidence;
+    prediction.fixedSystemCycles = prediction.scalarPrologueSystemCycles =
+        prediction.scalarEpilogueSystemCycles = 0;
+    prediction.baseSelectionScore = prediction.predictedSystemCounterCycles =
+        plan->diagnostic<double>("mixed_indirect_gather_wave_microseconds") *
+        profile.kernelTiming.systemCounterFrequencyMHz;
+    prediction.predictedMicroseconds =
+        plan->diagnostic<double>("mixed_indirect_gather_wave_microseconds");
+  }
   // The compiler's profiler-like elapsed prediction intentionally models the
   // kernel focus interval. A queued torch event measures the complete device
   // interval, which has a small completion floor for short kernels. Keep this
@@ -5192,7 +5507,11 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
     // semantic envelope because their structural table entry describes the
     // route resource cost before the grid launch completion tail.
     const bool keepStructuralElapsed =
-        plan->diagnostic<bool>("superblock_structural_completion_applied") &&
+        (plan->diagnostic<bool>("superblock_structural_completion_applied") ||
+         plan->diagnostic<bool>(
+             "simd_indirect_gather_wave_completion_applied") ||
+         plan->diagnostic<bool>(
+             "mixed_indirect_gather_wave_completion_applied")) &&
         !llvm::any_of(report.stageModel.stages,
                       [](const LogicalStageCost &stage) {
                         return stage.features.isGridStrideLoopShell;
@@ -6551,7 +6870,8 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
         std::errc::not_supported,
         "Stage Route Model found no materializable candidate");
   report.candidateElapsedCosts =
-      completeCandidateCosts(report, profile, report.kernelArgumentCount);
+      completeCandidateCosts(report, profile, report.kernelArgumentCount,
+                             options.numStages);
   report.decision =
       chooseBest(report.candidateElapsedCosts, report.allSimdCandidateLegal,
                  report.allSimtOnlyCandidateLegal, report.mixedCandidateLegal);

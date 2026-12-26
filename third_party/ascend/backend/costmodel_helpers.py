@@ -1097,6 +1097,7 @@ def _publish_route_transform_capability(metadata, opt) -> str:
         "cv_aiv_subblock_count": (2 if physical_aic_cores > 0 and physical_vector_cores == 2 * physical_aic_cores
                                   and getattr(opt, "enable_auto_bind_sub_block", None) is not False
                                   and getattr(opt, "auto_tile_and_bind_subblock", True) else 1),
+        "num_stages": getattr(opt, "num_stages", 1) or 1,
     }
     capability["dynamic_cv_pipeline_requested"] = bool(getattr(opt, "enable_dynamic_cv_pipeline", False))
     forced_candidate = metadata.get("backend_forced_route_candidate")

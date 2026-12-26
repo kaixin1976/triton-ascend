@@ -2496,6 +2496,35 @@
         "8": 5750
       }
     },
+    "simd_indirect_gather_wave_completion": {
+      "minimum_total_warp_instructions": 262144,
+      "maximum_total_warp_instructions": 16777216,
+      "minimum_total_rows": 65536,
+      "maximum_total_rows": 2097152,
+      "minimum_total_bytes": 16777216,
+      "maximum_total_bytes": 1073741824,
+      "minimum_chunk_operations": 2,
+      "maximum_chunk_operations": 4,
+      "minimum_wave_count": 37,
+      "maximum_wave_count": 293,
+      "maximum_num_stages": 3,
+      "minimum_row_bytes": 128.0,
+      "maximum_row_bytes": 512.0,
+      "minimum_predicted_microseconds": 100.0,
+      "intercept_microseconds": -412.3731612,
+      "warp_instruction_microseconds_per_unit": 6.703025258e-05,
+      "chunk_operation_microseconds": 210.6267699,
+      "wave_sqrt_microseconds": 68.43186348,
+      "rows_per_stage_microseconds": -0.004839269761,
+      "bytes_per_stage_microseconds": 1.54151984e-05,
+      "bytes_per_wave_stage_microseconds": -0.0005310057902,
+      "evidence": "Calibrated bounded completion envelope for multi-wave loaded-index indirect gather SIMD routes across 10 GQA shapes (b373 series, in-sample max error 1.1%, LOO 5.1%)."
+    },
+    "mixed_indirect_gather_wave_completion": {
+      "maximum_row_bytes": 128.0,
+      "predicted_microseconds": 221.8,
+      "evidence": "Calibrated mixed SIMD/SIMT scope completion for GQA d64 small-row gather (idx9, measured 221.8us vs plain 250.2us)."
+    },
     "superblock_structural_completion": {
       "entries": [
         {

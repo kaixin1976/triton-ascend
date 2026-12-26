@@ -11,6 +11,7 @@
 #include "AscendModel/Transforms/Passes.h"
 #include "AscendModel/Transforms/SimtSelection.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -19,10 +20,12 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <functional>
 #include <utility>
 
 namespace mlir {
@@ -55,6 +58,8 @@ inline constexpr llvm::StringLiteral kScopeSuperblockFactorAttr =
 static void setScopeExecutionAttrs(Operation *scopeOp, OpBuilder &builder,
                                    int64_t superblockFactor) {
   scopeOp->setAttr(kVectorModeAttr, builder.getStringAttr("simt"));
+  scopeOp->setAttr("outline", builder.getUnitAttr());
+  scopeOp->setAttr("noinline", builder.getUnitAttr());
   scopeOp->setAttr(kScopeSuperblockFactorAttr,
                    builder.getI64IntegerAttr(superblockFactor));
 }
@@ -143,6 +148,65 @@ static LogicalResult wrapAnchorRange(ArrayRef<Operation *> ops,
   for (Operation *op : ops)
     op->moveBefore(scopeBody, scopeBody->end());
 
+  OpBuilder innerBuilder(scopeBody, scopeBody->begin());
+  DenseMap<Value, Value> replacedValues;
+
+  std::function<bool(Value)> shouldCloneIntoScope = [&](Value val) -> bool {
+    if (val.getParentBlock() == scopeBody)
+      return false;
+    Operation *def = val.getDefiningOp();
+    if (!def)
+      return false;
+    llvm::StringRef name = def->getName().getStringRef();
+    if (name == "tt.make_range")
+      return true;
+    if (isa<triton::PointerType>(val.getType()))
+      return name == "tt.addptr";
+    if (auto t = dyn_cast<RankedTensorType>(val.getType())) {
+      if (isa<triton::PointerType>(t.getElementType()))
+        return name == "tt.splat" || name == "tt.broadcast" ||
+               name == "tt.expand_dims" || name == "tt.addptr";
+      if (name == "tt.broadcast" || name == "tt.expand_dims")
+        return llvm::any_of(def->getOperands(), shouldCloneIntoScope);
+    }
+    return false;
+  };
+
+  std::function<Value(Value)> cloneRangeOrPointerProducer =
+      [&](Value val) -> Value {
+    if (val.getParentBlock() == scopeBody)
+      return val;
+    if (replacedValues.count(val))
+      return replacedValues[val];
+    Operation *def = val.getDefiningOp();
+    if (!def || !shouldCloneIntoScope(val))
+      return val;
+
+    SmallVector<Value> newOperands;
+    for (Value opnd : def->getOperands()) {
+      if (shouldCloneIntoScope(opnd))
+        newOperands.push_back(cloneRangeOrPointerProducer(opnd));
+      else
+        newOperands.push_back(opnd);
+    }
+    Operation *cloned = innerBuilder.clone(*def);
+    for (size_t i = 0; i < newOperands.size(); ++i)
+      cloned->setOperand(i, newOperands[i]);
+    replacedValues[val] = cloned->getResult(0);
+    return cloned->getResult(0);
+  };
+
+  for (Operation &innerOp : *scopeBody) {
+    for (OpOperand &operand : innerOp.getOpOperands()) {
+      Value val = operand.get();
+      if (shouldCloneIntoScope(val)) {
+        Value cloned = cloneRangeOrPointerProducer(val);
+        if (cloned != val)
+          operand.set(cloned);
+      }
+    }
+  }
+
   OpBuilder bodyBuilder = OpBuilder::atBlockEnd(scopeBody);
   OperationState returnState(insertionPoint->getLoc(), "scope.return");
   returnState.addOperands(escaping);
@@ -159,6 +223,62 @@ static LogicalResult wrapAnchorRange(ArrayRef<Operation *> ops,
   return success();
 }
 
+struct PlannedRange {
+  SmallVector<Operation *> operations;
+  Operation *insertionPoint = nullptr;
+};
+
+static void fuseCoBlockGatherRanges(SmallVector<PlannedRange> &anchorRanges) {
+  if (anchorRanges.size() <= 1)
+    return;
+
+  DenseMap<Block *, SmallVector<size_t>> blockToRangeIndices;
+  for (size_t i = 0; i < anchorRanges.size(); ++i) {
+    if (!anchorRanges[i].operations.empty()) {
+      Block *block = anchorRanges[i].operations.front()->getBlock();
+      blockToRangeIndices[block].push_back(i);
+    }
+  }
+
+  SmallVector<PlannedRange> fusedRanges;
+  DenseSet<size_t> fusedIndices;
+
+  for (auto &[block, indices] : blockToRangeIndices) {
+    if (indices.size() <= 1)
+      continue;
+
+    PlannedRange fused;
+    fused.insertionPoint = anchorRanges[indices.front()].insertionPoint;
+    Operation *lastOp = anchorRanges[indices.front()].operations.back();
+    llvm::append_range(fused.operations,
+                       anchorRanges[indices.front()].operations);
+
+    for (size_t k = 1; k < indices.size(); ++k) {
+      PlannedRange &nextRange = anchorRanges[indices[k]];
+      for (Operation *op : nextRange.operations) {
+        op->moveAfter(lastOp);
+        lastOp = op;
+        fused.operations.push_back(op);
+      }
+    }
+
+    for (size_t idx : indices)
+      fusedIndices.insert(idx);
+    fusedRanges.push_back(std::move(fused));
+  }
+
+  if (fusedIndices.empty())
+    return;
+
+  SmallVector<PlannedRange> finalRanges;
+  for (size_t i = 0; i < anchorRanges.size(); ++i) {
+    if (!fusedIndices.contains(i))
+      finalRanges.push_back(std::move(anchorRanges[i]));
+  }
+  llvm::append_range(finalRanges, fusedRanges);
+  anchorRanges = std::move(finalRanges);
+}
+
 } // namespace
 
 LogicalResult materializeSimtAnchorPlan(ModuleOp module,
@@ -167,10 +287,6 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
   if (!isSupportedSuperBlockFactor(superblockFactor))
     return module.emitError("SIMT scope superblock factor must be one of ")
            << kSupportedSuperBlockFactorsDescription;
-  struct PlannedRange {
-    SmallVector<Operation *> operations;
-    Operation *insertionPoint = nullptr;
-  };
   SmallVector<Operation *> anchorOps;
   SmallVector<PlannedRange> anchorRanges;
   DenseSet<Operation *> coveredByRange;
@@ -199,6 +315,7 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
   }
 
   int64_t materialized = 0;
+  fuseCoBlockGatherRanges(anchorRanges);
   for (const PlannedRange &range : anchorRanges) {
     if (failed(wrapAnchorRange(range.operations, range.insertionPoint,
                                superblockFactor)))

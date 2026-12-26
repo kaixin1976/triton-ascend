@@ -372,6 +372,8 @@ struct SelectSimdSimtCostModelPass
         if (auto count =
                 object->getInteger("source_logical_program_count_hint"))
           options.sourceLogicalProgramCountHint = std::max<int64_t>(0, *count);
+        if (auto stages = object->getInteger("num_stages"))
+          options.numStages = std::max<int64_t>(1, *stages);
         if (auto count = object->getInteger("physical_vector_core_count_hint"))
           options.physicalVectorCoreCountHint = std::max<int64_t>(0, *count);
         if (auto count = object->getInteger("physical_aicore_count_hint"))

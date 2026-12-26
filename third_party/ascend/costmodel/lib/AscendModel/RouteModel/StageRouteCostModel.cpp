@@ -4410,7 +4410,55 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
             bestSimtIndex = simtIndex;
           }
         }
-        if (bestSimtIndex == mixedChoices.size()) {
+
+        bool useAllAnchorsSimt = false;
+        bool allAnchorsLegal = true;
+        StageRoutePlan allAnchorsTrial;
+        allAnchorsTrial.candidate = kind;
+        allAnchorsTrial.routeSuperblockFactor = factor;
+        double allAnchorsTotal = 0.0;
+        size_t anchorStageCount = 0;
+        for (size_t index = 0; index < mixedChoices.size(); ++index) {
+          const MixedChoice &choice = mixedChoices[index];
+          const bool isAnchorStage =
+              !costTable.stages[index].simtAnchorIndices.empty();
+          if (isAnchorStage)
+            ++anchorStageCount;
+          const StageImplementationCost *selected =
+              (isAnchorStage && choice.simt) ? choice.simt : choice.simd;
+          if (!selected) {
+            allAnchorsLegal = false;
+            break;
+          }
+          const double selectedCycles = (isAnchorStage && choice.simt)
+                                            ? choice.simtCycles
+                                            : choice.simdCycles;
+          allAnchorsTotal += selectedCycles;
+          allAnchorsTrial.implementations.push_back(selected->implementation);
+          allAnchorsTrial.scopeHandoffCycles.push_back(
+              selectedCycles - mixedBodyStageCost(costTable.stages[index],
+                                                  *selected, factor,
+                                                  scopeHandoff));
+          allAnchorsTrial.logicalStageCycles.push_back(selectedCycles);
+        }
+        allAnchorsLegal &= (anchorStageCount > 1);
+        allAnchorsLegal &=
+            subblocks == (hasCube(allAnchorsTrial) ? costTable.cvAivSubblocks : 1);
+        const bool haveRuntimeSchedule =
+            costTable.logicalProgramCountHint > 0 &&
+            costTable.physicalCoreCountHint > 0;
+        if (haveRuntimeSchedule && allAnchorsLegal)
+          allAnchorsTotal =
+              applyRuntimeSchedule(allAnchorsTrial, costTable, scopeHandoff)
+                  ? allAnchorsTrial.totalCycles
+                  : std::numeric_limits<double>::infinity();
+        if (allAnchorsLegal && (allAnchorsTotal < bestTotal ||
+                                bestSimtIndex == mixedChoices.size())) {
+          bestTotal = allAnchorsTotal;
+          useAllAnchorsSimt = true;
+        }
+
+        if (bestSimtIndex == mixedChoices.size() && !useAllAnchorsSimt) {
           StageRoutePlan invalid;
           invalid.candidate = kind;
           return invalid;
@@ -4422,10 +4470,15 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
         plan.totalCycles = 0.0;
         for (size_t index = 0; index < mixedChoices.size(); ++index) {
           const MixedChoice &choice = mixedChoices[index];
+          const bool isSimt =
+              useAllAnchorsSimt
+                  ? (!costTable.stages[index].simtAnchorIndices.empty() &&
+                     choice.simt)
+                  : (index == bestSimtIndex);
           const StageImplementationCost *selected =
-              index == bestSimtIndex ? choice.simt : choice.simd;
+              isSimt ? choice.simt : choice.simd;
           const double selectedCycles =
-              index == bestSimtIndex ? choice.simtCycles : choice.simdCycles;
+              isSimt ? choice.simtCycles : choice.simdCycles;
           plan.implementations.push_back(selected->implementation);
           plan.scopeHandoffCycles.push_back(
               selectedCycles - mixedBodyStageCost(costTable.stages[index],

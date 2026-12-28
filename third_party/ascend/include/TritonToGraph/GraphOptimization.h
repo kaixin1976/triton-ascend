@@ -48,29 +48,61 @@ enum class GraphOptimizationRuleId : GraphOptimizationRuleMask {
   // the same per-function candidate pool as the other TTIR graph rules; the
   // compile-mode guard prevents it from entering non-SIMT searches.
   RowCoalescing = 8,
+  StridedAxisCoalescing = 16,
+  ChunkCoalescing = 32,
+  StridedLoadStoreRewrite = 64,
   // DiagonalMaskRemoval rewrites compute logic rather than memory access, so
   // it is architecture and template independent.
   DiagonalMaskRemoval = 128,
   // ConvertModuloToMask linearizes wrapped tile addresses.  It runs before the
   // memory-access rules so they see the linear form.
   ConvertModuloToMask = 256,
-  // Reserved for the NarrowUnsignedTensor Manual-12 baseline while its
-  // semantics are migrated into AutoGraphSolver.
-  NarrowUnsignedTensor = 512,
+  // Bits 9..11 are the python-visible default-eligible set (3071).  The
+  // AutoGraphSolver identity owns bit 10: the python binding defaults
+  // rule_mask to 4095 so production compilation always runs the AGS provider,
+  // while program_grid.py's 3071 contract mask keeps bit 10 python-internal.
+  IndependentAxisTensorize = 512,
+  AutoGraphSolver = 1024,
+  PersistentTaskStripMining = 2048,
   // The following identities run at later IR stages. They share the automatic
   // solver's control plane, but their candidates can only be analyzed and
   // materialized after TritonToLinalg has exposed the required layout/memory
   // facts.
-  StridedAxisCoalescing = 16,
-  ChunkCoalescing = 32,
-  StridedLoadStoreRewrite = 64,
+  ResidentLoadForwarding = 4096,
+  IntermediatePrecisionBoundaryElision = 8192,
+  StoreCoveragePlanning = 16384,
+  ContiguousBlockAccessFormation = 32768,
+  // RFC #2686: the scan rewrite reorders the floating-point reduction (the
+  // fwd scan tile is wider than one block) and the row lift merges R query
+  // rows into one program; both pay off only for some shapes, so they stay
+  // fixed default-off.
+  SelectedBlockScan = 65536,
+  QueryRowBatching = 131072,
   // Post-TritonToLinalg buffer lifetime/coverage optimization. It shares the
   // solver rule mask even though its materializer runs on Linalg/MemRef IR.
-  MergeConcatLoadBuffer = 1024,
-  // Enables the generic AutoGraphSolver provider. Individual executable-op
-  // schemas carry their own target/type guards inside the solver language;
-  // this identity is not tied to a source graph pattern.
-  AutoGraphSolver = 2048,
+  // It sits outside the python 12-bit experiment window and is enabled through
+  // the C++ options default (kAllGraphOptimizationRuleMask).
+  MergeConcatLoadBuffer = 262144,
+};
+
+// Execution phase of every registered rule identity. Providers are scheduled
+// in phase order; the static_asserts below pin the relative order the later
+// layout/memory stages rely on.
+enum class GraphOptimizationRulePhase : uint8_t {
+  DiagonalMaskRemoval,
+  ConvertModuloToMask,
+  SelectedBlockScan,
+  ProgramMapping,
+  PersistentTaskMapping,
+  LoadStoreTranspose,
+  TransposePointwiseReorder,
+  ResidentLoadForwarding,
+  IntermediatePrecisionBoundaryElision,
+  StoreCoveragePlanning,
+  StoreCoalescing,
+  ContiguousBlockAccessFormation,
+  RowCoalescing,
+  Compatibility,
 };
 
 inline constexpr const char *kGraphOptimizationRuleMaskAttrName =
@@ -125,18 +157,32 @@ getGraphOptimizationRuleName(GraphOptimizationRuleId rule) {
     return "DiagonalMaskRemoval";
   case GraphOptimizationRuleId::ConvertModuloToMask:
     return "ConvertModuloToMask";
-  case GraphOptimizationRuleId::NarrowUnsignedTensor:
-    return "NarrowUnsignedTensor";
   case GraphOptimizationRuleId::StridedAxisCoalescing:
     return "StridedAxisCoalescing";
   case GraphOptimizationRuleId::ChunkCoalescing:
     return "ChunkCoalescing";
   case GraphOptimizationRuleId::StridedLoadStoreRewrite:
     return "StridedLoadStoreRewrite";
-  case GraphOptimizationRuleId::MergeConcatLoadBuffer:
-    return "MergeConcatLoadBuffer";
+  case GraphOptimizationRuleId::IndependentAxisTensorize:
+    return "IndependentAxisTensorizeRule";
   case GraphOptimizationRuleId::AutoGraphSolver:
     return "AutoGraphSolver";
+  case GraphOptimizationRuleId::PersistentTaskStripMining:
+    return "PersistentTaskStripMiningRule";
+  case GraphOptimizationRuleId::ResidentLoadForwarding:
+    return "ResidentLoadForwardingRule";
+  case GraphOptimizationRuleId::IntermediatePrecisionBoundaryElision:
+    return "IntermediatePrecisionBoundaryElisionRule";
+  case GraphOptimizationRuleId::StoreCoveragePlanning:
+    return "StoreCoveragePlanningRule";
+  case GraphOptimizationRuleId::ContiguousBlockAccessFormation:
+    return "ContiguousBlockAccessFormationRule";
+  case GraphOptimizationRuleId::SelectedBlockScan:
+    return "SelectedBlockScanRule";
+  case GraphOptimizationRuleId::QueryRowBatching:
+    return "QueryRowBatchingRule";
+  case GraphOptimizationRuleId::MergeConcatLoadBuffer:
+    return "MergeConcatLoadBuffer";
   }
   return "Unknown";
 }
@@ -180,12 +226,17 @@ getGraphOptimizationRulePhase(GraphOptimizationRuleId rule) {
   case GraphOptimizationRuleId::StridedAxisCoalescing:
   case GraphOptimizationRuleId::ChunkCoalescing:
   case GraphOptimizationRuleId::StridedLoadStoreRewrite:
+  // The AutoGraphSolver identity and the post-linalg MergeConcatLoadBuffer
+  // materializer are not source-phase rules; schedule them with the
+  // compatibility bridge.
+  case GraphOptimizationRuleId::AutoGraphSolver:
+  case GraphOptimizationRuleId::MergeConcatLoadBuffer:
     return GraphOptimizationRulePhase::Compatibility;
   }
   return GraphOptimizationRulePhase::Compatibility;
 }
 
-constexpr std::array<GraphOptimizationRuleId, 17>
+constexpr std::array<GraphOptimizationRuleId, 19>
     kGraphOptimizationRuleRegistry = {
         GraphOptimizationRuleId::LoadStoreTranspose,
         GraphOptimizationRuleId::TransposePointwiseReorder,
@@ -197,6 +248,7 @@ constexpr std::array<GraphOptimizationRuleId, 17>
         GraphOptimizationRuleId::ChunkCoalescing,
         GraphOptimizationRuleId::StridedLoadStoreRewrite,
         GraphOptimizationRuleId::IndependentAxisTensorize,
+        GraphOptimizationRuleId::AutoGraphSolver,
         GraphOptimizationRuleId::PersistentTaskStripMining,
         GraphOptimizationRuleId::ResidentLoadForwarding,
         GraphOptimizationRuleId::IntermediatePrecisionBoundaryElision,
@@ -204,6 +256,7 @@ constexpr std::array<GraphOptimizationRuleId, 17>
         GraphOptimizationRuleId::ContiguousBlockAccessFormation,
         GraphOptimizationRuleId::SelectedBlockScan,
         GraphOptimizationRuleId::QueryRowBatching,
+        GraphOptimizationRuleId::MergeConcatLoadBuffer,
 };
 
 constexpr bool hasUniqueSingleBitGraphOptimizationRuleIds() {
@@ -232,23 +285,18 @@ constexpr GraphOptimizationRuleMask kLegacyGraphOptimizationRuleMask =
         GraphOptimizationRuleId::TransposePointwiseReorder) |
     getGraphOptimizationRuleMask(GraphOptimizationRuleId::StoreCoalescing) |
     getGraphOptimizationRuleMask(GraphOptimizationRuleId::RowCoalescing) |
-    getGraphOptimizationRuleMask(GraphOptimizationRuleId::DiagonalMaskRemoval) |
-    getGraphOptimizationRuleMask(GraphOptimizationRuleId::ConvertModuloToMask) |
-    getGraphOptimizationRuleMask(
-        GraphOptimizationRuleId::NarrowUnsignedTensor) |
-    getGraphOptimizationRuleMask(
-        GraphOptimizationRuleId::StridedAxisCoalescing) |
+    getGraphOptimizationRuleMask(GraphOptimizationRuleId::StridedAxisCoalescing) |
     getGraphOptimizationRuleMask(GraphOptimizationRuleId::ChunkCoalescing) |
     getGraphOptimizationRuleMask(
         GraphOptimizationRuleId::StridedLoadStoreRewrite) |
-    getGraphOptimizationRuleMask(
-        GraphOptimizationRuleId::MergeConcatLoadBuffer) |
-    getGraphOptimizationRuleMask(GraphOptimizationRuleId::AutoGraphSolver);
+    getGraphOptimizationRuleMask(GraphOptimizationRuleId::DiagonalMaskRemoval) |
+    getGraphOptimizationRuleMask(GraphOptimizationRuleId::ConvertModuloToMask);
 
 constexpr GraphOptimizationRuleMask kKnownGraphOptimizationRuleMask =
     kLegacyGraphOptimizationRuleMask |
     getGraphOptimizationRuleMask(
         GraphOptimizationRuleId::IndependentAxisTensorize) |
+    getGraphOptimizationRuleMask(GraphOptimizationRuleId::AutoGraphSolver) |
     getGraphOptimizationRuleMask(
         GraphOptimizationRuleId::PersistentTaskStripMining) |
     getGraphOptimizationRuleMask(
@@ -260,7 +308,9 @@ constexpr GraphOptimizationRuleMask kKnownGraphOptimizationRuleMask =
     getGraphOptimizationRuleMask(
         GraphOptimizationRuleId::ContiguousBlockAccessFormation) |
     getGraphOptimizationRuleMask(GraphOptimizationRuleId::SelectedBlockScan) |
-    getGraphOptimizationRuleMask(GraphOptimizationRuleId::QueryRowBatching);
+    getGraphOptimizationRuleMask(GraphOptimizationRuleId::QueryRowBatching) |
+    getGraphOptimizationRuleMask(
+        GraphOptimizationRuleId::MergeConcatLoadBuffer);
 
 constexpr GraphOptimizationRuleMask kDefaultEligibleGraphOptimizationRuleMask =
     kLegacyGraphOptimizationRuleMask |
@@ -304,7 +354,11 @@ static_assert(
     "QueryRowBatching bits are fixed default-off (RFC #2686)");
 static_assert(kKnownGraphOptimizationRuleMask ==
                   (kDefaultEligibleGraphOptimizationRuleMask |
-                   kFixedDefaultOffGraphOptimizationRuleMask),
+                   kFixedDefaultOffGraphOptimizationRuleMask |
+                   getGraphOptimizationRuleMask(
+                       GraphOptimizationRuleId::AutoGraphSolver) |
+                   getGraphOptimizationRuleMask(
+                       GraphOptimizationRuleId::MergeConcatLoadBuffer)),
               "known graph rule identities must retain their scope partition");
 static_assert((kDefaultEligibleGraphOptimizationRuleMask &
                kFixedDefaultOffGraphOptimizationRuleMask) == 0,
@@ -344,12 +398,14 @@ isValidGraphOptimizationRuleMask(GraphOptimizationRuleMask ruleMask) {
 // TritonToLinalg and Linalg/MemRef solver stages make decisions from the same
 // experiment configuration. A module that did not run GraphOptimize retains
 // the historical all-rules-enabled behavior.
-inline uint16_t getModuleGraphOptimizationRuleMask(ModuleOp moduleOp) {
+inline GraphOptimizationRuleMask
+getModuleGraphOptimizationRuleMask(ModuleOp moduleOp) {
   auto maskAttr = moduleOp->getAttrOfType<IntegerAttr>(
       kGraphOptimizationRuleMaskAttrName);
   if (!maskAttr)
     return kAllGraphOptimizationRuleMask;
-  const uint16_t mask = static_cast<uint16_t>(maskAttr.getInt());
+  const GraphOptimizationRuleMask mask =
+      static_cast<GraphOptimizationRuleMask>(maskAttr.getInt());
   return isValidGraphOptimizationRuleMask(mask) ? mask : 0;
 }
 
@@ -359,10 +415,25 @@ inline bool isGraphOptimizationRuleEnabled(ModuleOp moduleOp,
           getGraphOptimizationRuleMask(rule)) != 0;
 }
 
+struct IndependentAxisTensorizeRuleOptions {
+  bool enabledForCompileMode = true;
+  bool iatAndPtsmEnabled = false;
+};
+struct PersistentTaskStripMiningRuleOptions {
+  bool enabledForCompileMode = true;
+};
+struct StoreCoalescingRuleOptions {
+  bool enabledForCompileMode = true;
+};
+struct ResidentLoadForwardingRuleOptions {};
+struct IntermediatePrecisionBoundaryElisionRuleOptions {};
+struct StoreCoveragePlanningRuleOptions {};
+struct ContiguousBlockAccessFormationRuleOptions {};
+
 struct GraphOptimizationOptions {
   // A zero mask intentionally disables every automatic graph-optimization
   // stage, including the later layout/memory and buffer materializers.
-  uint16_t enabledRuleMask = kAllGraphOptimizationRuleMask;
+  GraphOptimizationRuleMask enabledRuleMask = kAllGraphOptimizationRuleMask;
   uint8_t enabledNarrowUnsignedRuleMask = kAllNarrowUnsignedRuleMask;
   unsigned maxRewritesPerFunction = 64;
   unsigned ubCapacityBytes = 0;
@@ -396,6 +467,15 @@ struct GraphOptimizationOptions {
   // compilation must resolve a RuleDB and perform lookup only; it must never
   // turn a missing artifact into an unbounded online candidate search.
   bool allowOnlineSemanticEnumeration = false;
+  // Per-rule staging options shared with the provider factories.
+  IndependentAxisTensorizeRuleOptions independentAxisTensorize;
+  PersistentTaskStripMiningRuleOptions persistentTaskStripMining;
+  StoreCoalescingRuleOptions storeCoalescing;
+  ResidentLoadForwardingRuleOptions residentLoadForwarding;
+  IntermediatePrecisionBoundaryElisionRuleOptions
+      intermediatePrecisionBoundaryElision;
+  StoreCoveragePlanningRuleOptions storeCoveragePlanning;
+  ContiguousBlockAccessFormationRuleOptions contiguousBlockAccessFormation;
 };
 
 std::unique_ptr<OperationPass<ModuleOp>>

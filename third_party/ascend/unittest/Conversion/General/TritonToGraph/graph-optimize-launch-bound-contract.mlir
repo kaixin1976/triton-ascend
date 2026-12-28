@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=2048' -o - | FileCheck %s
+// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=1024' -o - | FileCheck %s
 
 // Launch-bound attributes are frontend-to-AGS proof inputs.  The graph pass
 // must consume them even when no database rule is selected, so they never

@@ -78,8 +78,13 @@ struct GraphUniverseBounds {
   // is walked; the union of indices
   // [0, count) is therefore exactly the same bounded universe as an
   // unpartitioned run without repeating its full recursive search per shard.
+  // By default the partition boundary is the final layer (maxNodes).  A
+  // smaller boundary lets a large universe split at the first explosive
+  // intermediate layer; every graph above that boundary is then reached only
+  // from the boundary graphs owned by this shard.
   unsigned finalLayerPartitionCount = 1;
   unsigned finalLayerPartitionIndex = 0;
+  unsigned partitionOperatorSize = 0;
   bool allowDynamicShapes = false;
   bool allowControlFlow = false;
   bool allowEffects = false;
@@ -90,6 +95,10 @@ struct GraphUniverseBounds {
 
   unsigned getMaxEffectfulNodes() const {
     return maxEffectfulNodes == 0 ? maxNodes : maxEffectfulNodes;
+  }
+
+  unsigned getPartitionOperatorSize() const {
+    return partitionOperatorSize == 0 ? maxNodes : partitionOperatorSize;
   }
 };
 

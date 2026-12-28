@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --verify-each '-graph-optimize=rule-mask=2048 narrow-unsigned-rule-mask=0 allow-online-semantic-enumeration=true' -o - | FileCheck %s
+// RUN: triton-opt %s --verify-each '-graph-optimize=rule-mask=1024 narrow-unsigned-rule-mask=0 allow-online-semantic-enumeration=true' -o - | FileCheck %s
 
 // These checks exercise only the generic AutoGraphSolver.  There is no
 // NarrowUnsigned candidate provider: i32 alternatives are enumerated from

@@ -30,6 +30,8 @@
 #include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -253,26 +255,34 @@ GraphOptimizePass::getStableOptions(GraphOptimizationOptions &options) {
     return failure();
   }
 
-  options.enabledRuleMask = static_cast<uint16_t>(cliRuleMask);
+  options.enabledRuleMask = static_cast<GraphOptimizationRuleMask>(cliRuleMask);
   options.enabledNarrowUnsignedRuleMask =
       static_cast<uint8_t>(cliNarrowUnsignedRuleMask);
   options.maxRewritesPerFunction = static_cast<unsigned>(cliMaxRewrites);
-  options.ubCapacityBytes =
-      static_cast<unsigned>(effectiveStoreCoalescingUBBudget);
+  // The legacy ub-capacity-bytes knob is the fallback budget for the explicit
+  // mapping/store budgets (see the graph-optimize option docs): an explicit
+  // value wins, otherwise the legacy budget applies.
+  const uint64_t effectiveMappingUBCapacity =
+      this->mappingUBCapacityBytes ? this->mappingUBCapacityBytes
+                                   : cliUBCapacityBytes;
+  const uint64_t effectiveStoreCoalescingUBBudget =
+      this->storeCoalescingUBBudgetBytes ? this->storeCoalescingUBBudgetBytes
+                                         : cliUBCapacityBytes;
+  options.ubCapacityBytes = static_cast<unsigned>(cliUBCapacityBytes);
   options.mappingUBCapacityBytes =
       static_cast<unsigned>(effectiveMappingUBCapacity);
   options.storeCoalescingUBBudgetBytes =
       static_cast<unsigned>(effectiveStoreCoalescingUBBudget);
-  options.ubSafetyPercent = static_cast<unsigned>(cliUBSafetyPercent);
-  options.reservedUBBytes = static_cast<unsigned>(cliReservedUBBytes);
+  options.ubSafetyPercent = static_cast<unsigned>(this->ubSafetyPercent);
+  options.reservedUBBytes = static_cast<unsigned>(this->reservedUBBytes);
   options.mappingL0ACapacityBytes =
-      static_cast<unsigned>(cliMappingL0ACapacityBytes);
+      static_cast<unsigned>(this->mappingL0ACapacityBytes);
   options.mappingL0BCapacityBytes =
-      static_cast<unsigned>(cliMappingL0BCapacityBytes);
+      static_cast<unsigned>(this->mappingL0BCapacityBytes);
   options.mappingL0CCapacityBytes =
-      static_cast<unsigned>(cliMappingL0CCapacityBytes);
-  options.l0SafetyPercent = static_cast<unsigned>(cliL0SafetyPercent);
-  options.coreNum = static_cast<unsigned>(cliCoreNum);
+      static_cast<unsigned>(this->mappingL0CCapacityBytes);
+  options.l0SafetyPercent = static_cast<unsigned>(this->l0SafetyPercent);
+  options.coreNum = static_cast<unsigned>(this->coreNum);
   options.compileMode = this->compileMode;
   options.compileOn91095 = this->compileOn91095;
   options.maxAutoGraphOnlineMilliseconds =
@@ -455,12 +465,12 @@ void populateBuiltinGraphOptimizationProviders(
   }
   if (isRuleEnabled(options.enabledRuleMask,
                     GraphOptimizationRuleId::IndependentAxisTensorize)) {
-    rules.push_back(
+    providers.push_back(
         createIndependentAxisTensorizeRule(options.independentAxisTensorize));
   }
   if (isRuleEnabled(options.enabledRuleMask,
                     GraphOptimizationRuleId::PersistentTaskStripMining)) {
-    rules.push_back(
+    providers.push_back(
         createPersistentTaskStripMiningRule(options.persistentTaskStripMining));
   }
   if (isRuleEnabled(options.enabledRuleMask,
@@ -477,11 +487,11 @@ void populateBuiltinGraphOptimizationProviders(
   }
   if (isRuleEnabled(options.enabledRuleMask,
                     GraphOptimizationRuleId::SelectedBlockScan)) {
-    rules.push_back(createSelectedBlockScanRule());
+    providers.push_back(createSelectedBlockScanRule());
   }
   if (isRuleEnabled(options.enabledRuleMask,
                     GraphOptimizationRuleId::QueryRowBatching)) {
-    rules.push_back(createQueryRowBatchingRule());
+    providers.push_back(createQueryRowBatchingRule());
   }
   const auto compileMode =
       triton::ascend::parseCompileMode(options.compileMode);

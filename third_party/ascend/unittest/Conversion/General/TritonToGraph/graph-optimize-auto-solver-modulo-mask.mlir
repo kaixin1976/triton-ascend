@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --verify-each '-graph-optimize=rule-mask=2048 allow-online-semantic-enumeration=true' -o - | FileCheck %s
+// RUN: triton-opt %s --verify-each '-graph-optimize=rule-mask=1024 allow-online-semantic-enumeration=true' -o - | FileCheck %s
 
 // C04 is proved at the store observation boundary.  The source load may use
 // the linear address only after it carries the same mask as the store; on true

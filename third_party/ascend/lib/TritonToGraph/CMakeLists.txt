@@ -107,6 +107,9 @@ add_triton_library(TritonToGraph
   MergeConcatLoadBuffer.cpp
   PermutationAnalysis.cpp
   Passes.cpp
+  ProgramAxisDependenceAnalysis.cpp
+  ProgramGridTransform.cpp
+  ProgramMappingScalarSpecialization.cpp
   RowLifting.cpp
   LegacyMemoryAccess/ChunkCoalescing.cpp
   LegacyMemoryAccess/RowCoalescing.cpp

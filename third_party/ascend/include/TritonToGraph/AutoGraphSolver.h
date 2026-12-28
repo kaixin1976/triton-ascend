@@ -408,8 +408,11 @@ struct SemanticEquivalenceProof {
   SmallVector<GraphSemanticDomain, 10> verifiedDomains;
   SmallVector<SemanticProofStep, 16> steps;
 
-  // Stable content hash used by offline databases and replay logs. The proof
-  // itself remains the source of truth; this is not a cryptographic signature.
+  // Stable content hash used by offline databases and replay logs. Identity
+  // covers the semantic claim only (normal forms, verified domains, backend);
+  // normalization proof steps are excluded so replays hash identically. The
+  // proof itself remains the source of truth; this is not a cryptographic
+  // signature.
   std::string getStableHash() const;
   std::string toJSON() const;
   static std::optional<SemanticEquivalenceProof>

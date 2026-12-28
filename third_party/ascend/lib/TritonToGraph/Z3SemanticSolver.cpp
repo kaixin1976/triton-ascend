@@ -23,6 +23,7 @@
 #include "TritonToGraph/Z3SemanticSolver.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
@@ -33,11 +34,14 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -60,6 +64,213 @@ static std::optional<unsigned> getBitWidth(Type type) {
     return 64;
   return std::nullopt;
 }
+
+namespace {
+// Polynomial normal form over the ring Z/2^W decides pure +/-/* bit-vector
+// identities exactly.  Bit-vector SAT engines routinely fail to prove
+// equivalences of two different multiplication trees (resolution requires
+// exponentially many steps), while expansion into monomials is a complete
+// decision procedure for the add/mul/sub fragment.  A pair whose value
+// difference normalizes to the zero polynomial is proven equivalent.
+struct PolyMonomialLess {
+  bool operator()(const std::vector<std::pair<uint64_t, uint64_t>> &lhs,
+                  const std::vector<std::pair<uint64_t, uint64_t>> &rhs) const {
+    return lhs < rhs;
+  }
+};
+using PolyMonomial = std::vector<std::pair<uint64_t, uint64_t>>;
+using PolyNormalForm = std::map<PolyMonomial, uint64_t, PolyMonomialLess>;
+
+struct PolynomialBuilder {
+  z3::context &context;
+  unsigned width;
+  uint64_t mask;
+  static constexpr size_t kMaximumMonomials = 4096;
+  static constexpr uint64_t kMaximumExponent = 1u << 16;
+
+  bool prune(PolyNormalForm &poly) const {
+    for (auto it = poly.begin(); it != poly.end();) {
+      if (it->second == 0)
+        it = poly.erase(it);
+      else
+        ++it;
+    }
+    return poly.size() <= kMaximumMonomials;
+  }
+
+  static PolyMonomial multiplyMonomials(const PolyMonomial &lhs,
+                                        const PolyMonomial &rhs) {
+    PolyMonomial merged;
+    merged.reserve(lhs.size() + rhs.size());
+    size_t i = 0;
+    size_t j = 0;
+    while (i < lhs.size() && j < rhs.size()) {
+      if (lhs[i].first < rhs[j].first) {
+        merged.push_back(lhs[i]);
+        ++i;
+      } else if (rhs[j].first < lhs[i].first) {
+        merged.push_back(rhs[j]);
+        ++j;
+      } else {
+        uint64_t exponent = lhs[i].second + rhs[j].second;
+        if (exponent > kMaximumExponent)
+          exponent = kMaximumExponent + 1;
+        merged.emplace_back(lhs[i].first, exponent);
+        ++i;
+        ++j;
+      }
+    }
+    merged.insert(merged.end(), lhs.begin() + i, lhs.end());
+    merged.insert(merged.end(), rhs.begin() + j, rhs.end());
+    return merged;
+  }
+
+  uint64_t multiplyCoefficients(uint64_t lhs, uint64_t rhs) const {
+    if (width <= 32)
+      return (lhs * rhs) & mask;
+    __uint128_t product = (__uint128_t)lhs * (__uint128_t)rhs;
+    return (uint64_t)(product & (__uint128_t)mask);
+  }
+
+  bool addInto(PolyNormalForm &dst, const PolyNormalForm &src,
+               bool negate) const {
+    for (const auto &entry : src) {
+      uint64_t coefficient = entry.second;
+      if (negate)
+        coefficient = (mask + 1 - coefficient) & mask;
+      uint64_t &slot = dst[entry.first];
+      slot = (slot + coefficient) & mask;
+    }
+    return prune(dst);
+  }
+
+  bool multiplyInto(PolyNormalForm &dst, const PolyNormalForm &src) const {
+    PolyNormalForm product;
+    for (const auto &lhs : dst) {
+      for (const auto &rhs : src) {
+        uint64_t coefficient = multiplyCoefficients(lhs.second, rhs.second);
+        if (coefficient == 0)
+          continue;
+        PolyMonomial monomial = multiplyMonomials(lhs.first, rhs.first);
+        uint64_t &slot = product[monomial];
+        slot = (slot + coefficient) & mask;
+        if (product.size() > kMaximumMonomials)
+          return false;
+      }
+    }
+    if (!prune(product))
+      return false;
+    dst = std::move(product);
+    return true;
+  }
+
+  bool build(const z3::expr &expression, PolyNormalForm &out) const {
+    z3::func_decl declaration = expression.decl();
+    unsigned kind = declaration.decl_kind();
+    if (kind == Z3_OP_BNUM) {
+      uint64_t value = 0;
+      if (!Z3_get_numeral_uint64(context, expression, &value))
+        return false;
+      out.emplace(PolyMonomial{}, value & mask);
+      return true;
+    }
+    if (kind == Z3_OP_BADD || kind == Z3_OP_BSUB) {
+      out.clear();
+      for (unsigned index = 0; index < expression.num_args(); ++index) {
+        PolyNormalForm term;
+        if (!build(expression.arg(index), term))
+          return false;
+        bool negate = (kind == Z3_OP_BSUB && index > 0);
+        if (!addInto(out, term, negate))
+          return false;
+      }
+      return true;
+    }
+    if (kind == Z3_OP_BNEG) {
+      PolyNormalForm term;
+      if (!build(expression.arg(0), term))
+        return false;
+      out.clear();
+      return addInto(out, term, /*negate=*/true);
+    }
+    if (kind == Z3_OP_BMUL) {
+      out.clear();
+      out.emplace(PolyMonomial{}, 1);
+      for (unsigned index = 0; index < expression.num_args(); ++index) {
+        PolyNormalForm factor;
+        if (!build(expression.arg(index), factor))
+          return false;
+        if (!multiplyInto(out, factor))
+          return false;
+      }
+      return true;
+    }
+    if (expression.num_args() == 0) {
+      // Uninterpreted atoms are shared across both sides through the worker
+      // atom cache, so the AST identity is a sound variable key here.
+      // Boolean atoms have no polynomial semantics and stay unsupported.
+      if (expression.get_sort().is_bool())
+        return false;
+      out.clear();
+      out.emplace(PolyMonomial{{Z3_get_ast_id(context, expression), 1}}, 1);
+      return true;
+    }
+    return false;
+  }
+
+  // Decides the truth value of a boolean condition built from +/-/*
+  // arithmetic equalities.  Returns nullopt when the fragment cannot decide
+  // it.  Only a "false" result is used by callers: a non-zero normal form
+  // difference does not imply functional difference modulo a composite
+  // modulus, so undecided cases never claim a proof.
+  std::optional<bool> evaluateTruth(const z3::expr &expression) const {
+    z3::func_decl declaration = expression.decl();
+    unsigned kind = declaration.decl_kind();
+    if (kind == Z3_OP_TRUE)
+      return true;
+    if (kind == Z3_OP_FALSE)
+      return false;
+    if (kind == Z3_OP_NOT) {
+      std::optional<bool> inner = evaluateTruth(expression.arg(0));
+      if (!inner)
+        return std::nullopt;
+      return !*inner;
+    }
+    if (kind == Z3_OP_AND || kind == Z3_OP_OR) {
+      bool sawUndecided = false;
+      bool accumulator = (kind == Z3_OP_AND);
+      for (unsigned index = 0; index < expression.num_args(); ++index) {
+        std::optional<bool> term = evaluateTruth(expression.arg(index));
+        if (!term) {
+          sawUndecided = true;
+          continue;
+        }
+        accumulator =
+            (kind == Z3_OP_AND) ? (accumulator && *term) : (accumulator || *term);
+        if (kind == Z3_OP_AND && !accumulator)
+          return false;
+        if (kind == Z3_OP_OR && accumulator)
+          return true;
+      }
+      if (sawUndecided)
+        return std::nullopt;
+      return accumulator;
+    }
+    if (kind == Z3_OP_EQ && expression.num_args() == 2) {
+      PolyNormalForm lhs;
+      PolyNormalForm rhs;
+      if (!build(expression.arg(0), lhs) || !build(expression.arg(1), rhs))
+        return std::nullopt;
+      // Identical normal forms make the equality a genuine algebraic
+      // identity; different normal forms prove nothing modulo 2^W.
+      if (lhs == rhs)
+        return true;
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+};
+} // namespace
 
 static std::optional<bool>
 getBooleanLiteral(const TensorSemanticExpr &expression) {
@@ -616,13 +827,23 @@ public:
                 unsigned maxQueriesPerWorkerContext,
                 unsigned retryTimeoutMilliseconds,
                 unsigned bitBlastTimeoutMilliseconds,
-                unsigned maxBitBlastWorkers)
+                unsigned maxBitBlastWorkers,
+                unsigned rlimit, bool abstractNonlinearProducts)
       : timeoutMilliseconds(timeoutMilliseconds),
         maxQueriesPerWorkerContext(
             std::max(1u, maxQueriesPerWorkerContext)),
         retryTimeoutMilliseconds(retryTimeoutMilliseconds),
         bitBlastTimeoutMilliseconds(bitBlastTimeoutMilliseconds),
-        maxBitBlastWorkers(std::max(1u, maxBitBlastWorkers)) {}
+        maxBitBlastWorkers(std::max(1u, maxBitBlastWorkers)),
+        rlimitLimit(rlimit),
+        abstractNonlinearProducts(abstractNonlinearProducts) {}
+
+  // Deterministic (rlimit) mode constants: the rlimit budget is the sole
+  // deciding authority and the wall clock is only a generous safety net, so
+  // query outcomes are load-independent and byte-reproducible.
+  static constexpr unsigned kRlimitSafetyWallMs = 3600000;
+  static constexpr unsigned kRetryRlimitFactor = 8;
+  static constexpr unsigned kFallbackRlimitFactor = 16;
 
   SemanticProofResult compare(const TensorDenotation &lhs,
                               const TensorDenotation &rhs) const {
@@ -667,10 +888,77 @@ public:
 
     std::string lastCounterexampleModel;
     std::string lastUnknownReason;
+    // Diagnostic: when TG_Z3_DUMP_SMT2_DIR is set, write the SMT form of any
+    // query that ends unknown, so offline analysis can inspect the exact
+    // formula shape (uninterpreted functions, quantifiers, arithmetic mix).
+    auto dumpUnknownFormula = [&](const z3::expr &formula) {
+      const char *dumpDir = ::getenv("TG_Z3_DUMP_SMT2_DIR");
+      if (!dumpDir)
+        return;
+      static std::atomic<unsigned> dumpCount{0};
+      unsigned dumpLimit = 8;
+      if (const char *limitText = ::getenv("TG_Z3_DUMP_SMT2_MAX"))
+        dumpLimit = (unsigned)strtoul(limitText, nullptr, 10);
+      unsigned dumpIndex = dumpCount.fetch_add(1);
+      if (dumpIndex >= dumpLimit)
+        return;
+      std::string path = (llvm::Twine(dumpDir) + "/unk_" +
+                          llvm::Twine(dumpIndex) + ".smt2")
+                             .str();
+      std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+      if (!stream)
+        return;
+      stream << ";; unknown reason: " << lastUnknownReason << "\n";
+      stream << Z3_ast_to_string(worker->context, formula) << "\n";
+      stream.close();
+      llvm::errs() << "[TG_Z3_DUMP] wrote " << path << " reason="
+                   << lastUnknownReason << "\n";
+      llvm::errs().flush();
+      int exitCode = 0;
+      if (const char *exitText = ::getenv("TG_Z3_DUMP_SMT2_EXIT"))
+        exitCode = (int)strtol(exitText, nullptr, 10);
+      if (exitCode && dumpCount.load() >= dumpLimit) {
+        llvm::errs() << "[TG_Z3_DUMP] dump limit reached, _Exit(" << exitCode
+                     << ")\n";
+        llvm::errs().flush();
+        std::_Exit(exitCode);
+      }
+    };
+    // Determinism bisect: env-gated per-query log. Each solver rung records a
+    // stable FNV-1a hash of its exact input formula (the simplified assumption
+    // handed to Z3) together with the worker identity and the rung outcome, so
+    // two runs can be grouped by hash: identical hashes with different
+    // outcomes prove in-process Z3 nondeterminism on identical formulas,
+    // while differing hashes for the same probe expose translation impurity.
+    // Zero overhead when TG_Z3_QUERY_LOG is unset.
+    auto logQuery = [&](WorkerState &w, char rung, const z3::expr &formula,
+                        z3::check_result status) {
+      static std::ofstream queryLog(::getenv("TG_Z3_QUERY_LOG")
+                                        ? ::getenv("TG_Z3_QUERY_LOG")
+                                        : "",
+                                    std::ios::app | std::ios::binary);
+      if (!queryLog.is_open())
+        return;
+      static std::mutex queryLogMutex;
+      const std::string text = Z3_ast_to_string(w.context, formula);
+      uint64_t hash = 1469598103934665603ull;
+      for (char c : text) {
+        hash ^= static_cast<unsigned char>(c);
+        hash *= 1099511628211ull;
+      }
+      const std::lock_guard<std::mutex> guard(queryLogMutex);
+      queryLog << "R=" << rung << " H=" << hash
+               << " W=" << reinterpret_cast<uintptr_t>(&w)
+               << " T=" << std::hash<std::thread::id>{}(
+                             std::this_thread::get_id())
+               << " S=" << static_cast<int>(status) << "\n";
+      queryLog.flush();
+    };
     auto check = [&](const z3::expr &condition) {
       z3::expr simplified = condition.simplify();
       z3::expr assumptions[] = {simplified};
       z3::check_result status = worker->solver.check(1, assumptions);
+      logQuery(*worker, 'P', simplified, status);
       if (status == z3::sat)
         lastCounterexampleModel = worker->solver.get_model().to_string();
       if (status == z3::unknown)
@@ -679,16 +967,30 @@ public:
         return status;
       bool retryableUnknown =
           lastUnknownReason.find("timeout") != std::string::npos ||
-          lastUnknownReason == "canceled" || lastUnknownReason == "incomplete";
-      if (!retryableUnknown)
+          lastUnknownReason == "canceled" || lastUnknownReason == "incomplete" ||
+          (rlimitLimit != 0 &&
+           lastUnknownReason.find("resource") != std::string::npos);
+      if (!retryableUnknown) {
+        dumpUnknownFormula(simplified);
         return status;
+      }
 
-      if (retryTimeoutMilliseconds > timeoutMilliseconds) {
+      if (abstractNonlinearProducts &&
+          proveAfterAbstractingProducts(simplified))
+        return z3::unsat;
+
+      if (retryTimeoutMilliseconds > timeoutMilliseconds || rlimitLimit != 0) {
         ++retryChecks;
         z3::params retryParameters(worker->context);
-        retryParameters.set("timeout", retryTimeoutMilliseconds);
+        if (rlimitLimit != 0) {
+          retryParameters.set("rlimit", rlimitLimit * kRetryRlimitFactor);
+          retryParameters.set("timeout", kRlimitSafetyWallMs);
+        } else {
+          retryParameters.set("timeout", retryTimeoutMilliseconds);
+        }
         worker->solver.set(retryParameters);
         status = worker->solver.check(1, assumptions);
+        logQuery(*worker, 'R', simplified, status);
         if (status == z3::unsat)
           ++retryUnsatChecks;
         else if (status == z3::sat) {
@@ -699,26 +1001,73 @@ public:
           lastUnknownReason = worker->solver.reason_unknown();
         }
         z3::params primaryParameters(worker->context);
-        primaryParameters.set("timeout", timeoutMilliseconds);
+        if (rlimitLimit != 0) {
+          primaryParameters.set("rlimit", rlimitLimit);
+          primaryParameters.set("timeout", kRlimitSafetyWallMs);
+        } else {
+          primaryParameters.set("timeout", timeoutMilliseconds);
+        }
         worker->solver.set(primaryParameters);
       }
 
-      if (status == z3::unknown && bitBlastTimeoutMilliseconds != 0 &&
+      // In rlimit mode the wall-clock flag is typically left at zero; the
+      // rung still applies because the retryable-unknown ladder above is
+      // driven by the rlimit budget rather than the wall clock.
+      if (status == z3::unknown &&
+          (bitBlastTimeoutMilliseconds != 0 || rlimitLimit != 0) &&
           (lastUnknownReason.find("timeout") != std::string::npos ||
-           lastUnknownReason == "canceled")) {
+           lastUnknownReason == "canceled" ||
+           (rlimitLimit != 0 &&
+            lastUnknownReason.find("resource") != std::string::npos))) {
+        // Bit-blasting cannot eliminate uninterpreted functions; those
+        // queries burn the full fallback budget here for nothing before
+        // the qfaufbv rung (which exists for exactly that fragment) ever
+        // runs.  Skip the rung when the simplified formula applies one.
+        bool mentionsUninterpretedFunction = false;
+        {
+          SmallVector<z3::expr, 32> pendingCheck{simplified};
+          while (!pendingCheck.empty() && !mentionsUninterpretedFunction) {
+            z3::expr current = pendingCheck.pop_back_val();
+            if (current.is_app()) {
+              if (current.num_args() > 0 &&
+                  current.decl().decl_kind() == Z3_OP_UNINTERPRETED)
+                mentionsUninterpretedFunction = true;
+              for (unsigned argumentIndex = 0;
+                   argumentIndex < current.num_args(); ++argumentIndex)
+                pendingCheck.push_back(current.arg(argumentIndex));
+            }
+          }
+        }
+        if (!mentionsUninterpretedFunction) {
         acquireBitBlastWorker();
         auto releaseBitBlastWorkerOnExit =
             llvm::make_scope_exit([&] { releaseBitBlastWorker(); });
         ++bitBlastChecks;
+        // Z3's rlimit counter is cumulative per context: the primary and
+        // retry rungs above have already spent their budgets on the worker
+        // context, so a tactic solver built there starts deep in the red and
+        // cancels on formulas it could otherwise decide.  Translate the
+        // simplified formula into a fresh context so this fallback rung
+        // receives its full budget.
+        z3::context fallbackContext;
+        z3::expr fallbackFormula = z3::to_expr(
+            fallbackContext,
+            Z3_translate(worker->context, simplified, fallbackContext));
         z3::tactic pipeline =
-            z3::tactic(worker->context, "simplify") &
-            z3::tactic(worker->context, "bit-blast") &
-            z3::tactic(worker->context, "sat");
+            z3::tactic(fallbackContext, "simplify") &
+            z3::tactic(fallbackContext, "bit-blast") &
+            z3::tactic(fallbackContext, "sat");
         z3::solver bitBlastSolver = pipeline.mk_solver();
-        z3::params parameters(worker->context);
-        parameters.set("timeout", bitBlastTimeoutMilliseconds);
+        z3::params parameters(fallbackContext);
+        if (rlimitLimit != 0) {
+          parameters.set("rlimit",
+                         rlimitLimit * kFallbackRlimitFactor);
+          parameters.set("timeout", kRlimitSafetyWallMs);
+        } else {
+          parameters.set("timeout", bitBlastTimeoutMilliseconds);
+        }
         bitBlastSolver.set(parameters);
-        bitBlastSolver.add(simplified);
+        bitBlastSolver.add(fallbackFormula);
         status = bitBlastSolver.check();
         if (status == z3::unsat)
           ++bitBlastUnsatChecks;
@@ -728,6 +1077,7 @@ public:
         } else {
           ++bitBlastUnknown;
           lastUnknownReason = bitBlastSolver.reason_unknown();
+        }
         }
       }
 
@@ -742,20 +1092,34 @@ public:
         acquireBitBlastWorker();
         auto releaseQfaufbvWorkerOnExit =
             llvm::make_scope_exit([&] { releaseBitBlastWorker(); });
-        z3::tactic qfaufbv(worker->context, "qfaufbv");
+        // Same fresh-context rationale as the bit-blast rung above: the
+        // shared worker context has already consumed the primary/retry
+        // budgets, which would starve this decisive tactic on exactly the
+        // borderline formulas it exists for.
+        z3::context fallbackContext;
+        z3::expr fallbackFormula = z3::to_expr(
+            fallbackContext,
+            Z3_translate(worker->context, simplified, fallbackContext));
+        z3::tactic qfaufbv(fallbackContext, "qfaufbv");
         z3::solver qfaufbvSolver = qfaufbv.mk_solver();
-        z3::params parameters(worker->context);
+        z3::params parameters(fallbackContext);
         unsigned qfaufbvTimeoutMilliseconds = std::max(
             timeoutMilliseconds,
             std::max(retryTimeoutMilliseconds, bitBlastTimeoutMilliseconds));
-        parameters.set("timeout", qfaufbvTimeoutMilliseconds);
+        if (rlimitLimit != 0) {
+          parameters.set("rlimit", rlimitLimit * kFallbackRlimitFactor);
+          parameters.set("timeout", kRlimitSafetyWallMs);
+        } else {
+          parameters.set("timeout", qfaufbvTimeoutMilliseconds);
+        }
         qfaufbvSolver.set(parameters);
-        qfaufbvSolver.add(simplified);
+        qfaufbvSolver.add(fallbackFormula);
         status = qfaufbvSolver.check();
         if (status == z3::sat) {
           lastCounterexampleModel = qfaufbvSolver.get_model().to_string();
         } else if (status == z3::unknown) {
           lastUnknownReason = qfaufbvSolver.reason_unknown();
+          dumpUnknownFormula(simplified);
         }
       }
       return status;
@@ -864,6 +1228,29 @@ public:
       return makeProved("z3-simplified-semantic-inequality",
                         "Z3 simplifier reduced semantic inequality to false");
     }
+    // Polynomial normal-form fast path: a pure +/-/* value difference that
+    // normalizes to the zero polynomial modulo 2^W is a genuine algebraic
+    // identity.  Bit-vector SAT engines cannot decide such identities in
+    // practice when the operand trees differ, so decide them exactly here.
+    {
+      unsigned valueWidth = lhsValue->get_sort().is_bv()
+                                ? lhsValue->get_sort().bv_size()
+                                : 0;
+      if (valueWidth > 0 && valueWidth <= 64) {
+        PolynomialBuilder builder{worker->context, valueWidth,
+                                  valueWidth >= 64
+                                      ? ~0ull
+                                      : ((1ull << valueWidth) - 1)};
+        std::optional<bool> identicallyFalse =
+            builder.evaluateTruth(simplifiedInequality);
+        if (identicallyFalse && !*identicallyFalse) {
+          ++polyNormalFormProved;
+          return makeProved(
+              "poly-normal-form-zero-difference",
+              "value difference normalizes to the zero polynomial");
+        }
+      }
+    }
     z3::check_result status = check(simplifiedInequality);
     if (status == z3::unsat)
       return makeProved("z3-unsat-semantic-inequality",
@@ -883,7 +1270,9 @@ public:
     // have timed out.
     if (lhs.defined.structurallyEquals(rhs.defined) &&
         (lastUnknownReason.find("timeout") != std::string::npos ||
-         lastUnknownReason == "canceled")) {
+         lastUnknownReason == "canceled" ||
+         (rlimitLimit != 0 &&
+          lastUnknownReason.find("resource") != std::string::npos))) {
       SmallVector<TensorSemanticExpr, 2> shiftAmounts;
       collectConjunctiveShiftAmounts(lhs.defined, shiftAmounts);
       const unsigned branchTimeoutMilliseconds = std::max(
@@ -896,7 +1285,12 @@ public:
           continue;
 
         z3::params branchParameters(worker->context);
-        branchParameters.set("timeout", branchTimeoutMilliseconds);
+        if (rlimitLimit != 0) {
+          branchParameters.set("rlimit", rlimitLimit * kFallbackRlimitFactor);
+          branchParameters.set("timeout", kRlimitSafetyWallMs);
+        } else {
+          branchParameters.set("timeout", branchTimeoutMilliseconds);
+        }
         worker->solver.set(branchParameters);
         bool allBranchesUnsat = true;
         for (uint64_t value = 0; value < *width; ++value) {
@@ -913,7 +1307,12 @@ public:
             ++finiteShiftDomainSatChecks;
             lastCounterexampleModel = worker->solver.get_model().to_string();
             z3::params primaryParameters(worker->context);
-            primaryParameters.set("timeout", timeoutMilliseconds);
+            if (rlimitLimit != 0) {
+              primaryParameters.set("rlimit", rlimitLimit);
+              primaryParameters.set("timeout", kRlimitSafetyWallMs);
+            } else {
+              primaryParameters.set("timeout", timeoutMilliseconds);
+            }
             worker->solver.set(primaryParameters);
             return makeRefuted(
                 "Z3 found a counterexample after finite shift-domain split");
@@ -927,7 +1326,12 @@ public:
           allBranchesUnsat = false;
         }
         z3::params primaryParameters(worker->context);
-        primaryParameters.set("timeout", timeoutMilliseconds);
+        if (rlimitLimit != 0) {
+          primaryParameters.set("rlimit", rlimitLimit);
+          primaryParameters.set("timeout", kRlimitSafetyWallMs);
+        } else {
+          primaryParameters.set("timeout", timeoutMilliseconds);
+        }
         worker->solver.set(primaryParameters);
         if (allBranchesUnsat)
           return makeProved(
@@ -938,11 +1342,72 @@ public:
     return makeUnknown();
   }
 
+  bool proveAfterAbstractingProducts(const z3::expr &formula) const {
+    z3::context &context = formula.ctx();
+    z3::params normalize(context);
+    normalize.set("som", true);
+    z3::expr normalized = formula.simplify(normalize);
+    z3::expr_vector products(context);
+    z3::expr_vector variables(context);
+    llvm::DenseSet<Z3_ast> visited;
+    SmallVector<z3::expr, 32> work{normalized};
+    while (!work.empty()) {
+      z3::expr term = work.pop_back_val();
+      if (!term.is_app() || !visited.insert(term).second)
+        continue;
+      if (term.decl().decl_kind() == Z3_OP_BMUL) {
+        unsigned symbolicFactors = 0;
+        for (unsigned index = 0; index < term.num_args(); ++index)
+          symbolicFactors += !term.arg(index).is_numeral();
+        if (symbolicFactors > 1) {
+          products.push_back(term);
+          variables.push_back(z3::to_expr(
+              context,
+              Z3_mk_fresh_const(context, "ags_product", term.get_sort())));
+          continue;
+        }
+      }
+      for (unsigned index = 0; index < term.num_args(); ++index)
+        work.push_back(term.arg(index));
+    }
+    if (products.empty())
+      return false;
+
+    // Independent variables include every valuation of the original products.
+    // An UNSAT abstraction certifies the original formula; a SAT abstraction
+    // can have spurious models and must fall through to the exact solver.
+    z3::expr abstracted = normalized.substitute(products, variables);
+    z3::context abstractContext;
+    z3::expr translated = z3::to_expr(
+        abstractContext, Z3_translate(context, abstracted, abstractContext));
+    z3::tactic tactic(abstractContext, "qfbv");
+    z3::solver solver = tactic.mk_solver();
+    z3::params parameters(abstractContext);
+    if (rlimitLimit != 0) {
+      parameters.set("rlimit", std::min(rlimitLimit, 250000u) *
+                                    kRetryRlimitFactor);
+      parameters.set("timeout", kRlimitSafetyWallMs);
+    } else {
+      parameters.set("timeout", timeoutMilliseconds);
+    }
+    solver.set(parameters);
+    solver.add(translated);
+    return solver.check() == z3::unsat;
+  }
+
   struct WorkerState {
-    explicit WorkerState(unsigned timeoutMilliseconds)
+    explicit WorkerState(unsigned timeoutMilliseconds,
+                         unsigned rlimitLimit)
         : solver(context) {
       z3::params parameters(context);
-      parameters.set("timeout", timeoutMilliseconds);
+      if (rlimitLimit != 0) {
+        // Deterministic mode: the rlimit budget decides the query and the
+        // wall clock is only a generous safety net.
+        parameters.set("rlimit", rlimitLimit);
+        parameters.set("timeout", kRlimitSafetyWallMs);
+      } else {
+        parameters.set("timeout", timeoutMilliseconds);
+      }
       solver.set(parameters);
     }
 
@@ -990,7 +1455,7 @@ public:
       if (worker.use_count() == 1)
         return worker;
     std::shared_ptr<WorkerState> worker =
-        std::make_shared<WorkerState>(timeoutMilliseconds);
+        std::make_shared<WorkerState>(timeoutMilliseconds, rlimitLimit);
     workers.push_back(worker);
     ++workerContextCreations;
     return worker;
@@ -1032,6 +1497,8 @@ public:
   const unsigned retryTimeoutMilliseconds;
   const unsigned bitBlastTimeoutMilliseconds;
   const unsigned maxBitBlastWorkers;
+  const unsigned rlimitLimit;
+  const bool abstractNonlinearProducts;
   mutable std::mutex bitBlastPoolMutex;
   mutable std::condition_variable bitBlastPoolCondition;
   mutable unsigned activeBitBlastWorkers = 0;
@@ -1046,6 +1513,7 @@ public:
   mutable std::atomic<uint64_t> otherUnknown{0};
   mutable std::atomic<uint64_t> simplifierProved{0};
   mutable std::atomic<uint64_t> simplifierRefuted{0};
+  mutable std::atomic<uint64_t> polyNormalFormProved{0};
   mutable std::atomic<uint64_t> retryChecks{0};
   mutable std::atomic<uint64_t> retryUnsatChecks{0};
   mutable std::atomic<uint64_t> retrySatChecks{0};
@@ -1066,12 +1534,15 @@ Z3SemanticSolver::Z3SemanticSolver(unsigned timeoutMilliseconds,
                                    unsigned maxQueriesPerWorkerContext,
                                    unsigned retryTimeoutMilliseconds,
                                    unsigned bitBlastTimeoutMilliseconds,
-                                   unsigned maxBitBlastWorkers)
+                                   unsigned maxBitBlastWorkers,
+                                   unsigned rlimit,
+                                   bool abstractNonlinearProducts)
     : impl(std::make_unique<Impl>(timeoutMilliseconds,
                                   maxQueriesPerWorkerContext,
                                   retryTimeoutMilliseconds,
                                   bitBlastTimeoutMilliseconds,
-                                  maxBitBlastWorkers)) {}
+                                  maxBitBlastWorkers, rlimit,
+                                  abstractNonlinearProducts)) {}
 
 Z3SemanticSolver::~Z3SemanticSolver() = default;
 

@@ -1,5 +1,5 @@
 // RUN: triton-opt %s -graph-optimize='compile-on-910-95=true rule-mask=2560' --verify-each | FileCheck %s
-// RUN: triton-opt %s -graph-optimize='compile-on-910-95=true rule-mask=2048 allow-online-semantic-enumeration=true' --verify-each | FileCheck %s --check-prefix=P02-ONLY
+// RUN: triton-opt %s -graph-optimize='compile-on-910-95=true rule-mask=1024 allow-online-semantic-enumeration=true' --verify-each | FileCheck %s --check-prefix=P02-ONLY
 // RUN: triton-opt %s -graph-optimize='compile-on-910-95=false' --verify-each | FileCheck %s --check-prefix=OTHER
 // RUN: triton-opt %s -graph-optimize='compile-on-910-95=true rule-mask=512' --verify-each | FileCheck %s --check-prefix=HISTOGRAM-OFF
 //

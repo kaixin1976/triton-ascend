@@ -1,5 +1,5 @@
-// RUN: triton-opt %s --verify-each -graph-optimize='compile-on-910-95=true rule-mask=2048 allow-online-semantic-enumeration=true' -o - | FileCheck %s --check-prefix=AGS
-// RUN: triton-opt %s --verify-each -graph-optimize='compile-on-910-95=false rule-mask=2048 allow-online-semantic-enumeration=true' -o - | FileCheck %s --check-prefix=OTHER
+// RUN: triton-opt %s --verify-each -graph-optimize='compile-on-910-95=true rule-mask=1024 allow-online-semantic-enumeration=true' -o - | FileCheck %s --check-prefix=AGS
+// RUN: triton-opt %s --verify-each -graph-optimize='compile-on-910-95=false rule-mask=1024 allow-online-semantic-enumeration=true' -o - | FileCheck %s --check-prefix=OTHER
 
 // This is the histogram semantic-search POC baseline. The solver is not given
 // graph as a rewrite pattern. It imports the TTIR graph, enumerates well-typed

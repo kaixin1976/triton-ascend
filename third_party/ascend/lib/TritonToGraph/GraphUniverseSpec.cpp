@@ -498,7 +498,7 @@ GraphUniverseSpec::parse(llvm::StringRef source, std::string &error) {
            "max_shape_symbols", "allow_dynamic_shapes",
            "allow_control_flow", "allow_effects",
            "final_layer_partition_count",
-           "final_layer_partition_index"},
+           "final_layer_partition_index", "partition_operator_size"},
           "bounds", error) ||
       !readRequiredUnsigned(*bounds, "max_nodes", spec.bounds.maxNodes,
                             error) ||
@@ -531,6 +531,10 @@ GraphUniverseSpec::parse(llvm::StringRef source, std::string &error) {
   if (bounds->get("final_layer_partition_index") &&
       !readRequiredUnsigned(*bounds, "final_layer_partition_index",
                             spec.bounds.finalLayerPartitionIndex, error))
+    return std::nullopt;
+  if (bounds->get("partition_operator_size") &&
+      !readRequiredUnsigned(*bounds, "partition_operator_size",
+                            spec.bounds.partitionOperatorSize, error))
     return std::nullopt;
 
   if (!readStringArray(*root, "catalog_dialects", spec.catalogDialects,
@@ -633,6 +637,16 @@ bool GraphUniverseSpec::verify(std::string &error) const {
   }
   if (bounds.finalLayerPartitionCount > 1 && bounds.maxNodes < 2) {
     error = "final-layer partitioning requires max_nodes >= 2 so every "
+            "partition contains the complete operand prefix";
+    return false;
+  }
+  if (bounds.getPartitionOperatorSize() > bounds.maxNodes) {
+    error = "partition_operator_size must not exceed max_nodes";
+    return false;
+  }
+  if (bounds.finalLayerPartitionCount > 1 &&
+      bounds.getPartitionOperatorSize() < 2) {
+    error = "partitioning requires partition_operator_size >= 2 so every "
             "partition contains the complete operand prefix";
     return false;
   }
@@ -904,6 +918,8 @@ std::string GraphUniverseSpec::toCanonicalJSON() const {
      << bounds.finalLayerPartitionCount
      << ",\n    \"final_layer_partition_index\":"
      << bounds.finalLayerPartitionIndex
+     << ",\n    \"partition_operator_size\":"
+     << bounds.getPartitionOperatorSize()
      << ",\n    \"allow_dynamic_shapes\":"
      << (bounds.allowDynamicShapes ? "true" : "false")
      << ",\n    \"allow_control_flow\":"

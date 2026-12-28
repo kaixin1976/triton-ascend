@@ -206,6 +206,57 @@ TEST(Z3SemanticSolverTest, DefersFallbackUntilAfterConcreteRefinement) {
   EXPECT_EQ(pendingResult.pendingProofCacheRemaining, 0u);
   EXPECT_EQ(pendingResult.pendingProofCacheRejected, 0u);
   EXPECT_EQ(pendingResult.resolvedProofCache.pairs.size(), 1u);
+
+  SemanticEquivalenceOracle primaryOnly(normalizer);
+  Z3SemanticSolver residualSolver(/*timeoutMilliseconds=*/1000);
+  SemanticEquivalenceOracle residualOracle(normalizer, &residualSolver);
+  OfflineEquivalenceProofOptions residualOptions = options;
+  residualOptions.residualProofOracle = &residualOracle;
+  residualOptions.retainResolvedProofCache = false;
+  OfflineEquivalenceProofResult recovered = OfflineEquivalenceProver().prove(
+      graphs, fingerprints, primaryOnly, residualOptions);
+  EXPECT_TRUE(recovered.isComplete());
+  ASSERT_EQ(recovered.pairs.size(), 1u);
+  EXPECT_EQ(recovered.pairs.front().status, SemanticProofStatus::Proved);
+  EXPECT_FALSE(recovered.pairs.front().getProofCertificate().empty());
+  EXPECT_EQ(recovered.semanticQuotientClasses, 1u);
+  EXPECT_TRUE(recovered.resolvedProofCache.pairs.empty());
+  EXPECT_EQ(residualSolver.getStatistics().proved, 2u);
+}
+
+TEST(Z3SemanticSolverTest, ProvesSignedOrderWithAbstractedProducts) {
+  MLIRContext context;
+  Type i1 = IntegerType::get(&context, 1);
+  Type i32 = IntegerType::get(&context, 32);
+  using Kind = TensorSemanticKind;
+  auto x = TensorSemanticExpr::symbol(&context, "x", i32);
+  auto square = TensorSemanticExpr::operation(Kind::Multiply, i32, {x, x});
+  auto cube = TensorSemanticExpr::operation(Kind::Multiply, i32, {x, square});
+  auto shifted = TensorSemanticExpr::operation(Kind::Add, i32, {x, square});
+  auto translatedCube =
+      TensorSemanticExpr::operation(Kind::Add, i32, {square, cube});
+  auto factoredCube =
+      TensorSemanticExpr::operation(Kind::Multiply, i32, {x, shifted});
+  auto less = [&](const TensorSemanticExpr &left,
+                  const TensorSemanticExpr &right) {
+    return TensorSemanticExpr::operation(Kind::SignedLessThan, i1,
+                                         {left, right});
+  };
+  TensorDenotation lhs = makeScalar(
+      TensorSemanticExpr::operation(
+          Kind::Xor, i1, {less(cube, x), less(cube, translatedCube)}),
+      context);
+  TensorDenotation rhs = makeScalar(
+      TensorSemanticExpr::operation(
+          Kind::Xor, i1, {less(factoredCube, shifted), less(x, shifted)}),
+      context);
+
+  Z3SemanticSolver solver(40, 1, 0, 0, 8, 100000,
+                          /*abstractNonlinearProducts=*/true);
+  auto result = solver.compareNormalized(lhs, rhs);
+  ASSERT_TRUE(result.isProved()) << result.reason;
+  ASSERT_TRUE(result.proof);
+  EXPECT_TRUE(solver.replay(*result.proof).isProved());
 }
 
 TEST(Z3SemanticSolverTest, RetriesOnlyPrimaryTimeoutsWithLargerBudget) {

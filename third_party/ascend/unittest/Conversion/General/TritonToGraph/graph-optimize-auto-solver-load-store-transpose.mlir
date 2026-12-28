@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --verify-each '-graph-optimize=rule-mask=2048 allow-online-semantic-enumeration=true' -o - | FileCheck %s
+// RUN: triton-opt %s --verify-each '-graph-optimize=rule-mask=1024 allow-online-semantic-enumeration=true' -o - | FileCheck %s
 
 // The solver receives no LoadStoreTranspose pattern.  tt.load and tt.trans
 // contribute only their basic denotations.  Import normalization proves that

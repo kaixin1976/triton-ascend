@@ -238,6 +238,33 @@ TEST(GraphUniverseSpecTest, FinalLayerPartitionIsFiniteAndHashed) {
       << error;
 }
 
+TEST(GraphUniverseSpecTest, PartitionOperatorSizeCanPrecedeFinalLayer) {
+  std::string source = kSpecA;
+  size_t begin = source.find("\"max_shape_symbols\": 1,");
+  ASSERT_NE(begin, std::string::npos);
+  begin += std::string("\"max_shape_symbols\": 1,").size();
+  source.insert(begin,
+                "\n    \"final_layer_partition_count\": 4,"
+                "\n    \"final_layer_partition_index\": 2,"
+                "\n    \"partition_operator_size\": 2,");
+  std::string error;
+  std::optional<GraphUniverseSpec> spec =
+      GraphUniverseSpec::parse(source, error);
+  ASSERT_TRUE(spec) << error;
+  EXPECT_EQ(spec->bounds.getPartitionOperatorSize(), 2u);
+  EXPECT_NE(spec->toCanonicalJSON().find("\"partition_operator_size\":2"),
+            std::string::npos);
+
+  std::string invalid = source;
+  size_t index = invalid.find("\"partition_operator_size\": 2");
+  ASSERT_NE(index, std::string::npos);
+  invalid.replace(index, std::string("\"partition_operator_size\": 2").size(),
+                  "\"partition_operator_size\": 9");
+  EXPECT_FALSE(GraphUniverseSpec::parse(invalid, error));
+  EXPECT_NE(error.find("must not exceed max_nodes"), std::string::npos)
+      << error;
+}
+
 TEST(GraphUniverseSpecTest, PointerDomainIsExplicitAndCanonical) {
   std::string error;
   std::optional<GraphUniverseSpec> spec = GraphUniverseSpec::parse(kSpecA, error);

@@ -130,7 +130,15 @@ struct OfflineEnumerationPrefixCache {
   std::string partitionFamilyHash;
   std::string semanticsHash;
   unsigned maximumOperatorSize = 0;
+  // The partition scheme used while producing this prefix. A consumer may
+  // extend the prefix with a different partition layer, so this metadata is
+  // kept separate from the current universe bounds.
+  unsigned partitionOperatorSize = 0;
+  unsigned partitionCount = 1;
+  unsigned partitionIndex = 0;
+  bool partitionMetadataPresent = false;
   bool quotientEquivalentOperands = false;
+  bool semanticFrontierCatalogOnly = false;
   std::vector<OfflineTypedGraph> graphs;
   // One byte per graph.  A set bit means the prefix build proved that this
   // graph is the deterministic representative retained for later expansion.
@@ -163,7 +171,13 @@ struct OfflineEnumerationPrefixCache {
   static std::optional<OfflineEnumerationPrefixCache>
   fromJSON(llvm::StringRef serialized, MLIRContext &context,
            std::string &error,
-           size_t maxGraphs = std::numeric_limits<size_t>::max());
+           size_t maxGraphs = std::numeric_limits<size_t>::max(),
+           bool verifyStableHash = true);
+  static std::optional<OfflineEnumerationPrefixCache>
+  fromBinary(llvm::StringRef serialized, MLIRContext &context,
+             std::string &error,
+             size_t maxGraphs = std::numeric_limits<size_t>::max(),
+             bool verifyStableHash = true);
 };
 
 struct OfflineEnumerationOptions {
@@ -216,6 +230,21 @@ struct OfflineEnumerationOptions {
   // multi-gigabyte copies.  Tests and embedding callers keep copy semantics
   // unless they opt in explicitly.
   bool consumePrefixCache = false;
+  // A hash-bound prefix already carries proof-certified operand-frontier
+  // bits.  When extending only its final layer, re-denote those cached
+  // representatives lazily as they are selected instead of replaying every
+  // prefix graph before enumeration.  This is incompatible with modes that
+  // need a complete prefix semantic index.
+  bool lazyPrefixSemanticReplay = false;
+  // S3: pipeline the per-candidate generation (graph build, canonical key,
+  // denotation) through a bounded worker pool while the serial recursion
+  // keeps submitting candidates and a single consumer replays the exact
+  // serial decision procedure in submission order.  Emission order, graph
+  // ids, and every artifact hash stay byte-identical; the flag is only
+  // honored when the graph budget is unlimited so the serial early-exit on
+  // `hitGraphLimit` cannot diverge between the producer and the serial
+  // schedule.
+  bool parallelCandidateGeneration = false;
   // Optional cooperative cancellation hook for resource budgets.  The
   // enumerator polls it inside the Cartesian-product walk so a single large
   // enumeration stage cannot run past a caller's wall/RSS limit unchecked.
@@ -289,6 +318,7 @@ struct OfflineEnumerationResult {
   uint64_t finalLayerPartitionPrefixesPruned = 0;
   unsigned finalLayerPartitionCount = 1;
   unsigned finalLayerPartitionIndex = 0;
+  unsigned partitionOperatorSize = 0;
   std::string finalLayerPartitionScheme;
   std::string finalLayerPartitionFamilyHash;
   uint64_t completePrefixGraphCount = 0;
@@ -301,6 +331,10 @@ struct OfflineEnumerationResult {
   bool finalLayerSemanticQuotient = false;
   bool semanticFrontierCatalogOnly = false;
   bool semanticCatalogCompressed = false;
+  // Boundary graphs are generated once at partitionOperatorSize. Layers above
+  // the boundary read the complete boundary and partition their own root
+  // operand prefix, which makes cross-shard joins exhaustive.
+  bool intermediatePartitionCoverageComplete = true;
   bool schemaReachabilityOnly = false;
   bool hitGraphLimit = false;
   bool interrupted = false;
@@ -313,7 +347,8 @@ struct OfflineEnumerationResult {
            (finalLayerPartitionCount > 1 ||
             (unrealizedCandidateSchemaOperations.empty() &&
              unrealizedCandidateSchemas.empty())) &&
-           unsupportedUniverseFeatures.empty();
+           unsupportedUniverseFeatures.empty() &&
+           intermediatePartitionCoverageComplete;
   }
 
   // Completeness of the proof-safe semantic catalog. This deliberately
@@ -327,7 +362,8 @@ struct OfflineEnumerationResult {
            (finalLayerPartitionCount > 1 ||
             (unrealizedCandidateSchemaOperations.empty() &&
              unrealizedCandidateSchemas.empty())) &&
-           unsupportedUniverseFeatures.empty();
+           unsupportedUniverseFeatures.empty() &&
+           intermediatePartitionCoverageComplete;
   }
 
   bool isSchemaReachabilityComplete() const {

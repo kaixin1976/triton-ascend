@@ -1,5 +1,5 @@
-// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=2048 allow-online-semantic-enumeration=true' -o - | FileCheck %s
-// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=2048' -o - | FileCheck %s --check-prefix=NO-DB
+// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=1024 allow-online-semantic-enumeration=true' -o - | FileCheck %s
+// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=1024' -o - | FileCheck %s --check-prefix=NO-DB
 
 // AutoGraphSolver is only given primitive integer tensor semantics. It imports
 // this graph, enumerates arith.subi(scan, input), and proves the candidate by

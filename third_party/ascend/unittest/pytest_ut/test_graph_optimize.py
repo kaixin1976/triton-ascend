@@ -833,7 +833,7 @@ def test_auto_graph_solver_diagonal_integer_equivalence(monkeypatch, tmp_path):
     configurations = (
         ("b0", False, "0", "tt.reduce", "arith.subi"),
         ("b1", True, "128", "arith.subi", "tt.reduce"),
-        ("b2", True, "2048", "arith.subi", "tt.reduce"),
+        ("b2", True, "1024", "arith.subi", "tt.reduce"),
     )
     outputs = {}
     for name, enabled, rule_mask, present, absent in configurations:
@@ -902,7 +902,7 @@ def test_auto_graph_solver_linearizes_wrapped_tile():
     """AGS-only proves the linear masked load without the manual P04 rule."""
     options = NPUOptions(arch="Ascend910B1", enable_graph_optimize=False)
 
-    ttir = make_wrapped_tile_ttir(options, rule_mask=2048)
+    ttir = make_wrapped_tile_ttir(options, rule_mask=1024)
 
     assert "arith.remsi" not in ttir
     assert "arith.cmpi slt" in ttir
@@ -974,7 +974,7 @@ def test_convert_modulo_to_mask_numerical_equivalence(monkeypatch, tmp_path):
     configurations = (
         ("b0", False, "0"),
         ("b1", True, "256"),
-        ("b2", True, "2048"),
+        ("b2", True, "1024"),
     )
     outputs = {}
     ttirs = {}

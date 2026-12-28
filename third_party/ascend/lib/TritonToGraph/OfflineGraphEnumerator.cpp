@@ -39,9 +39,15 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <condition_variable>
 #include <functional>
+#include <future>
+#include <mutex>
+#include <queue>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -57,7 +63,7 @@ using namespace mlir::triton::cfg;
 namespace {
 
 static constexpr StringLiteral kFinalLayerPartitionScheme =
-    "hierarchical-short-operand-prefix-v3";
+    "hierarchical-first-operand-id-v5";
 
 template <typename Function>
 static void parallelForWork(unsigned count, unsigned requestedJobs,
@@ -137,6 +143,42 @@ static std::string makeKey(StringRef operationName, Type resultType,
   for (unsigned operand : operands)
     stream << '|' << operand;
   return storage;
+}
+
+// Component-identity hash backing the emittedGraphIds fast gate. It mirrors
+// makeKey's spelling decisions exactly: null and empty attribute dictionaries
+// hash identically, and operand ids mix in order. Within one MLIRContext the
+// uniqued Type/Attribute pointers fully determine the printed spelling, so a
+// hash miss proves the printed key differs from every emitted key. A hash hit
+// still falls back to the exact string comparison, so collisions cannot change
+// the outcome — this gate only removes string construction from the common
+// miss path. FNV-1a is a deterministic in-process filter; it is not used as
+// graph identity.
+static uint64_t hashCanonicalKey(StringRef operationName, Type resultType,
+                                 DictionaryAttr attributes,
+                                 ArrayRef<unsigned> operands) {
+  uint64_t hash = UINT64_C(14695981039346656037);
+  auto mix = [&](unsigned char byte) {
+    hash ^= byte;
+    hash *= UINT64_C(1099511628211);
+  };
+  auto mixPointer = [&](const void *pointer) {
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(pointer);
+    for (unsigned shift = 0; shift != sizeof(uintptr_t) * 8; shift += 8)
+      mix(static_cast<unsigned char>((bits >> shift) & 0xff));
+  };
+  for (unsigned char byte : operationName)
+    mix(byte);
+  mix('\0');
+  mixPointer(resultType.getAsOpaquePointer());
+  mixPointer(attributes && !attributes.empty()
+                 ? attributes.getAsOpaquePointer()
+                 : nullptr);
+  mix(static_cast<unsigned char>(operands.size()));
+  for (unsigned operand : operands)
+    for (unsigned shift = 0; shift != 32; shift += 8)
+      mix(static_cast<unsigned char>((operand >> shift) & 0xff));
+  return hash;
 }
 
 // FNV-1a is a deterministic partition key; it is not used as graph identity.
@@ -408,24 +450,75 @@ private:
 
   TensorSemanticExpr internTreeLeaves(
       const TensorSemanticExpr &expression) {
-    if (!expression ||
-        storedExpressionRoots.contains(expression.getAsOpaquePointer()))
+    if (!expression)
       return expression;
-    if (expression.getOperands().empty())
-      return internLeaf(expression);
 
-    SmallVector<TensorSemanticExpr, 4> operands;
-    bool changed = false;
-    for (const TensorSemanticExpr &operand : expression.getOperands()) {
-      TensorSemanticExpr canonical = internTreeLeaves(operand);
-      changed |= canonical.getAsOpaquePointer() != operand.getAsOpaquePointer();
-      operands.push_back(std::move(canonical));
+    // MemoryState expressions can contain one write node per static lane.
+    // A masked store therefore creates a very deep tree, and a recursive
+    // walk here can overflow the host stack before enumeration starts.  Use
+    // an explicit postorder worklist so canonicalization is depth-safe while
+    // preserving the original child-before-parent rewrite order.
+    using WorkItem = std::pair<TensorSemanticExpr, bool>;
+    SmallVector<WorkItem, 32> worklist;
+    llvm::DenseMap<const void *, TensorSemanticExpr> canonical;
+    worklist.emplace_back(expression, false);
+    while (!worklist.empty()) {
+      WorkItem item = std::move(worklist.back());
+      worklist.pop_back();
+      TensorSemanticExpr current = std::move(item.first);
+      if (!current)
+        continue;
+      const void *identity = current.getAsOpaquePointer();
+      if (canonical.contains(identity))
+        continue;
+      if (storedExpressionRoots.contains(identity)) {
+        canonical.try_emplace(identity, current);
+        continue;
+      }
+
+      ArrayRef<TensorSemanticExpr> operands = current.getOperands();
+      if (!item.second && !operands.empty()) {
+        worklist.emplace_back(current, true);
+        for (const TensorSemanticExpr &operand : operands) {
+          if (!operand)
+            continue;
+          const void *operandIdentity = operand.getAsOpaquePointer();
+          if (!canonical.contains(operandIdentity) &&
+              !storedExpressionRoots.contains(operandIdentity))
+            worklist.emplace_back(operand, false);
+        }
+        continue;
+      }
+
+      if (operands.empty()) {
+        canonical.try_emplace(identity, internLeaf(current));
+        continue;
+      }
+
+      SmallVector<TensorSemanticExpr, 4> rewrittenOperands;
+      rewrittenOperands.reserve(operands.size());
+      bool changed = false;
+      for (const TensorSemanticExpr &operand : operands) {
+        TensorSemanticExpr rewritten = operand;
+        if (operand) {
+          auto found = canonical.find(operand.getAsOpaquePointer());
+          if (found != canonical.end())
+            rewritten = found->second;
+        }
+        changed |= rewritten.getAsOpaquePointer() !=
+                   operand.getAsOpaquePointer();
+        rewrittenOperands.push_back(std::move(rewritten));
+      }
+      TensorSemanticExpr rewritten = current;
+      if (changed)
+        rewritten = TensorSemanticExpr::operation(
+            current.getKind(), current.getType(), rewrittenOperands,
+            current.getPayload());
+      canonical.try_emplace(identity, std::move(rewritten));
     }
-    if (!changed)
-      return expression;
-    return TensorSemanticExpr::operation(
-        expression.getKind(), expression.getType(), operands,
-        expression.getPayload());
+
+    auto found = canonical.find(expression.getAsOpaquePointer());
+    return found == canonical.end() ? expression : found->second;
   }
 
   TensorSemanticExpr storeExpression(
@@ -533,6 +626,93 @@ static Attribute materializeAttribute(
 }
 
 } // namespace
+
+// S3: the pure generation half of addGraph produces this snapshot. The
+// accept half replays the serial decision procedure against it. Workers
+// never touch shared mutable state: operand reachable sets and operand
+// denotations are captured by value on the producer thread before submit.
+struct CandidateProposal {
+  bool keyStringBuilt = false;
+  std::string key;
+  uint64_t keyHash = 0;
+  OfflineTypedGraph graph;
+  bool denotationFailed = false;
+  std::optional<TensorDenotation> normalizedDenotation;
+  std::optional<TensorDenotation> finalLayerDenotation;
+  std::optional<AbstractSemanticSignature> abstractSignature;
+  // Accept-half inputs carried through the pipeline so the drained replay
+  // sees exactly what the serial path would have passed.
+  std::string keyOperationName;
+  const TTIRCandidateOpSchema *candidateSchema = nullptr;
+};
+
+// Placeholder for the candidate's own graph id inside its reachable set.
+// Ids are assigned at append time, so generation stores this sentinel (it
+// sorts last exactly like the real, monotonically increasing id) and the
+// accept half rewrites it before the graph record is stored.
+constexpr unsigned kS3SelfIdSentinel = std::numeric_limits<unsigned>::max();
+
+// S3: steady-state worker pool for candidate generation. The producer
+// (serial recursion) submits generation lambdas and never blocks on them;
+// the producer thread later pops the futures in submission order and replays
+// the serial decision procedure, which preserves the exact serial emission
+// sequence.
+class CandidateGenerationPool {
+public:
+  explicit CandidateGenerationPool(unsigned workers) : stop_(false) {
+    workers = std::max(1u, workers);
+    threads_.reserve(workers);
+    for (unsigned i = 0; i < workers; ++i)
+      threads_.emplace_back([this] { workerLoop(); });
+  }
+  ~CandidateGenerationPool() { shutdown(); }
+  CandidateGenerationPool(const CandidateGenerationPool &) = delete;
+  CandidateGenerationPool &operator=(const CandidateGenerationPool &) = delete;
+  std::future<CandidateProposal> submit(std::function<CandidateProposal()> task) {
+    std::packaged_task<CandidateProposal()> packaged(std::move(task));
+    std::future<CandidateProposal> future = packaged.get_future();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      tasks_.push(std::move(packaged));
+    }
+    cv_.notify_one();
+    return future;
+  }
+  void shutdown() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_)
+        return;
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (std::thread &thread : threads_)
+      if (thread.joinable())
+        thread.join();
+    threads_.clear();
+  }
+
+private:
+  void workerLoop() {
+    for (;;) {
+      std::packaged_task<CandidateProposal()> task;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
+        if (stop_ && tasks_.empty())
+          return;
+        task = std::move(tasks_.front());
+        tasks_.pop();
+      }
+      task();
+    }
+  }
+  std::vector<std::thread> threads_;
+  std::queue<std::packaged_task<CandidateProposal()>> tasks_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool stop_;
+};
 
 uint64_t AbstractSemanticSignature::getBucketHash() const {
   llvm::hash_code hash = llvm::hash_combine(
@@ -690,6 +870,9 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       spec.bounds.finalLayerPartitionCount;
   result.finalLayerPartitionIndex =
       spec.bounds.finalLayerPartitionIndex;
+  const unsigned partitionOperatorSize =
+      spec.bounds.getPartitionOperatorSize();
+  result.partitionOperatorSize = partitionOperatorSize;
   result.finalLayerPartitionScheme = kFinalLayerPartitionScheme.str();
   GraphUniverseSpec partitionFamily = spec;
   // The fixed family name binds the partition algorithm into every shard and
@@ -704,8 +887,8 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       options.normalizer;
   result.quotientEquivalentOperands = useOperandQuotient;
   const bool useFinalLayerSemanticQuotient =
-      options.finalLayerSemanticQuotient && useOperandQuotient &&
-      !options.schemaReachabilityOnly;
+      options.finalLayerSemanticQuotient && options.semantics &&
+      options.normalizer && !options.schemaReachabilityOnly;
   const bool useSemanticFrontierCatalog =
       options.semanticFrontierCatalogOnly && options.semantics &&
       options.normalizer &&
@@ -714,15 +897,28 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
   result.semanticFrontierCatalogOnly = useSemanticFrontierCatalog;
   result.semanticCatalogCompressed = useFinalLayerSemanticQuotient ||
                                      useSemanticFrontierCatalog;
+  // Boundary graphs are generated once at partitionOperatorSize.  Layers
+  // above that boundary read the complete boundary and partition their own
+  // root operand prefix, so cross-shard joins remain exhaustive.
+  result.intermediatePartitionCoverageComplete = true;
   result.schemaReachabilityOnly = options.schemaReachabilityOnly;
   result.semanticValidationJobs = std::max(1u, options.semanticValidationJobs);
+  // S3a phase attribution. Telemetry goes to stderr only; no report field
+  // changes, so every artifact hash stays byte-identical.
+  const std::chrono::steady_clock::time_point enumerationStartTime =
+      std::chrono::steady_clock::now();
+  const std::chrono::steady_clock::time_point prefixSetupStart =
+      enumerationStartTime;
+  uint64_t prefixSetupNs = 0;
+  bool prefixSetupLatched = false;
+  uint64_t candidateBuildNs = 0;
   if (options.quotientEquivalentOperands && !useOperandQuotient)
     result.unsupportedUniverseFeatures.push_back(
         "operand quotient requires semantics and normalizer");
   if (options.finalLayerSemanticQuotient && !useFinalLayerSemanticQuotient)
     result.unsupportedUniverseFeatures.push_back(
-        "final-layer semantic quotient requires operand quotient, semantics, "
-        "normalizer, and exhaustive enumeration");
+        "final-layer semantic quotient requires semantics, normalizer, and "
+        "exhaustive enumeration");
   if (options.semanticFrontierCatalogOnly && !useSemanticFrontierCatalog)
     result.unsupportedUniverseFeatures.push_back(
         "semantic frontier catalog requires semantics, normalizer, and "
@@ -1020,14 +1216,120 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
   sortAndUnique(result.nonSearchableSemanticSchemas);
   sortAndUnique(result.unsupportedUniverseFeatures);
 
+  // A semantic-frontier catalog does not need to retain an intermediate
+  // graph that no later declarative schema can consume.  Build a conservative
+  // type/effect closure once from the finite schema domain.  This is only a
+  // may-consume test: a false result is never inferred from a missing proof,
+  // and callbacks whose partial contract is unavailable are treated as
+  // potentially legal.  Complete enumeration keeps the historical catalog;
+  // the closure is used only by the explicitly compressed frontier mode.
+  llvm::DenseMap<Type, uint16_t> consumableEffectMaskByType;
+  std::array<bool, 3> consumableStateDomain = {false, false, false};
+  if (useSemanticFrontierCatalog) {
+    for (const TTIRCandidateOpSchema *schema : enumerableSchemaSet) {
+      auto assignments = attributeAssignments.find(schema);
+      if (assignments == attributeAssignments.end())
+        continue;
+      for (DictionaryAttr attributes : assignments->second) {
+        for (Type candidateResultType : uniqueTypes) {
+          if (schema->canProduceResult &&
+              !schema->canProduceResult(candidateResultType, attributes))
+            continue;
+          for (unsigned operandIndex = 0;
+               operandIndex < schema->operandCount; ++operandIndex) {
+            auto required = llvm::find_if(
+                schema->operandEffectRequirements,
+                [&](const auto &requirement) {
+                  return requirement.operandIndex == operandIndex;
+                });
+            uint16_t effectMask = 0;
+            if (required != schema->operandEffectRequirements.end()) {
+              effectMask = static_cast<uint16_t>(
+                  1u << static_cast<unsigned>(required->effectKind));
+            } else {
+              effectMask = static_cast<uint16_t>(
+                  (1u << (static_cast<unsigned>(
+                               TTIRCandidateEffectKind::BufferWrite) +
+                          1)) -
+                  1u);
+            }
+            for (Type candidateOperandType : uniqueTypes) {
+              SmallVector<Type, 8> partialAssignment(schema->operandCount,
+                                                      Type{});
+              partialAssignment[operandIndex] = candidateOperandType;
+              bool mayTypeCheck = true;
+              if (schema->mayBeWellTypedAssignment) {
+                mayTypeCheck = schema->mayBeWellTypedAssignment(
+                    candidateResultType, partialAssignment, attributes);
+              } else if (schema->mayBeWellTyped && operandIndex == 0) {
+                mayTypeCheck = schema->mayBeWellTyped(
+                    candidateResultType,
+                    ArrayRef<Type>(partialAssignment).take_front(1),
+                    attributes);
+              }
+              if (mayTypeCheck)
+                consumableEffectMaskByType[candidateOperandType] |=
+                    effectMask;
+            }
+          }
+          for (TTIRCandidateStateDomain domain : schema->implicitStateDomains)
+            consumableStateDomain[static_cast<unsigned>(domain)] = true;
+        }
+      }
+    }
+  }
+
+  auto mayExtendFromSchemaClosure = [&](const OfflineTypedGraph &graph) {
+    if (!useSemanticFrontierCatalog ||
+        graph.operatorSize == 0 ||
+        graph.operatorSize >= spec.bounds.maxNodes ||
+        graph.effectKind != TTIRCandidateEffectKind::Pure)
+      return true;
+    uint16_t effectMask = consumableEffectMaskByType.lookup(graph.resultType);
+    if (effectMask & (1u << static_cast<unsigned>(graph.effectKind)))
+      return true;
+    for (unsigned domain = 0; domain < consumableStateDomain.size(); ++domain)
+      if (consumableStateDomain[domain] &&
+          graphProvidesState(
+              graph, static_cast<TTIRCandidateStateDomain>(domain)))
+        return true;
+    return false;
+  };
+
   llvm::StringMap<unsigned> emittedGraphIds;
+  // Hash-only gate above emittedGraphIds: makeKey allocates a string for
+  // every candidate, but a hashCanonicalKey miss proves the key is new, so
+  // the string and the exact lookup only run when the hash hits.
+  llvm::DenseSet<uint64_t> emittedKeyHashes;
+  // Columnar copies of the two hottest per-graph fields. Both the prefix
+  // cache replay and addGraph append paths populate these, so the
+  // Cartesian-product recursion can test effect kinds and union
+  // reachable-operator sets without fetching full OfflineTypedGraph records
+  // out of a multi-gigabyte graphs vector. reachableOffsets is standard CSR:
+  // graph g occupies reachableFlat[reachableOffsets[g], reachableOffsets[g+1]).
+  std::vector<uint8_t> effectKindColumn;
+  std::vector<unsigned> reachableOffsets;
+  std::vector<unsigned> reachableFlat;
+  auto graphReachable = [&](unsigned graphId) -> ArrayRef<unsigned> {
+    return ArrayRef<unsigned>(reachableFlat.data() + reachableOffsets[graphId],
+                              reachableOffsets[graphId + 1] -
+                                  reachableOffsets[graphId]);
+  };
   llvm::StringMap<uint64_t> emittedByOperation;
   // Sparse compact ownership makes non-frontier entries one pointer each and
   // avoids repeating large inline TensorDenotation metadata for every
   // surviving representative.
   OfflineDenotationStorage denotationStorage;
-  std::vector<std::unique_ptr<StoredTensorDenotation>> quotientDenotations;
+  // Several cached prefix graphs can have the same normalized denotation.
+  // Keep one immutable stored value and let equivalent graph IDs share it;
+  // graph IDs and frontier membership remain independent of this storage
+  // optimization.  A shared pointer is intentional here: prefix replay may
+  // retain an alias until the final-layer compaction pass.
+  std::vector<std::shared_ptr<StoredTensorDenotation>> quotientDenotations;
   std::vector<bool> operandFrontier;
+  // Keep every intermediate-boundary graph in every shard so graph IDs and
+  // canonical keys remain identical. Only its owner shard may expand it.
+  std::vector<uint8_t> partitionExpansionOwner;
   using CandidateSchemaList =
       SmallVector<const TTIRCandidateOpSchema *, 1>;
   // Cached prefixes contain millions of lower-layer graphs but no local
@@ -1047,6 +1349,8 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       finalLayerAbstractSignatures;
   std::vector<std::unique_ptr<StoredTensorDenotation>>
       finalLayerRawDenotations;
+  std::vector<uint8_t> denotationInProgress;
+  std::function<bool(unsigned)> ensureQuotientDenotation;
   uint64_t cancellationPollCounter = 0;
   auto shouldStop = [&]() {
     if (!options.shouldStop)
@@ -1065,6 +1369,18 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
           TTIRCandidateEffectKind rootEffect) {
         unsigned effectfulNodes =
             rootEffect == TTIRCandidateEffectKind::Pure ? 0 : 1;
+        if (effectKindColumn.size() == result.graphs.size() &&
+            !effectKindColumn.empty()) {
+          for (unsigned graphId : reachableOperators) {
+            if (graphId >= effectKindColumn.size())
+              continue;
+            if (static_cast<TTIRCandidateEffectKind>(
+                    effectKindColumn[graphId]) !=
+                TTIRCandidateEffectKind::Pure)
+              ++effectfulNodes;
+          }
+          return effectfulNodes > spec.bounds.getMaxEffectfulNodes();
+        }
         for (unsigned graphId : reachableOperators) {
           if (graphId >= result.graphs.size())
             continue;
@@ -1074,141 +1390,211 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
         }
         return effectfulNodes > spec.bounds.getMaxEffectfulNodes();
       };
-  auto addGraph = [&](StringRef operationName,
-                      TTIRCandidateEffectKind effectKind, Type resultType,
-                      DictionaryAttr attributes,
-                      ArrayRef<unsigned> operands,
-                      StringRef keyOperationName,
-                      bool *accepted = nullptr,
-                      const TTIRCandidateOpSchema *candidateSchema = nullptr) {
+  auto ownsPartitionBoundary = [&](const OfflineTypedGraph &graph,
+                                   unsigned ownerPartitionOperatorSize,
+                                   unsigned ownerPartitionCount,
+                                   unsigned ownerPartitionIndex) {
+    if (ownerPartitionCount <= 1 ||
+        graph.operatorSize != ownerPartitionOperatorSize)
+      return true;
+    const std::string partitionPrefix =
+        makeKey(graph.operationName, graph.resultType, graph.attributes, {});
+    const unsigned prefixLength = std::min<unsigned>(
+        graph.operands.size(), graph.operands.size() >= 3 ? 2 : 1);
+    return getFinalLayerPartition(
+               partitionPrefix,
+               ArrayRef<unsigned>(graph.operands).take_front(prefixLength),
+               ownerPartitionCount) == ownerPartitionIndex;
+  };
+  auto ownsCurrentPartitionBoundary =
+      [&](const OfflineTypedGraph &graph) {
+        return ownsPartitionBoundary(
+            graph, partitionOperatorSize,
+            spec.bounds.finalLayerPartitionCount,
+            spec.bounds.finalLayerPartitionIndex);
+      };
+  // ---- S3: generate/accept split of the former addGraph body ----
+  // The generation half is a pure function of the layer snapshot. It builds
+  // the graph record (from producer-captured operand reachable-set copies),
+  // the canonical key, and - when this layer does not defer semantic
+  // validation - the denotation (from producer-captured operand denotation
+  // copies). The accept half replays the serial decision procedure: dedup,
+  // bounds, semantic-quotient class membership against the evolving maps,
+  // and the append bookkeeping. The serial path composes both inline on one
+  // thread, so its behavior is unchanged; the pipeline path
+  // (options.parallelCandidateGeneration) runs the generation half on
+  // workers and replays the accept half on the producer thread in
+  // submission order, preserving the exact serial emission sequence.
+  auto generateCandidate =
+      [&](StringRef operationName, TTIRCandidateEffectKind effectKind,
+          Type resultType, DictionaryAttr attributes,
+          ArrayRef<unsigned> operands, StringRef keyOperationName,
+          ArrayRef<SmallVector<unsigned, 8>> operandReachableCopies,
+          bool denotationAvailable,
+          ArrayRef<TensorDenotation> operandDenotations,
+          const TTIRCandidateOpSchema *candidateSchema) -> CandidateProposal {
+    CandidateProposal proposal;
+    proposal.keyOperationName = keyOperationName.str();
+    proposal.candidateSchema = candidateSchema;
+    proposal.keyHash =
+        hashCanonicalKey(keyOperationName, resultType, attributes, operands);
+    proposal.graph.operationName = operationName.str();
+    proposal.graph.effectKind = effectKind;
+    proposal.graph.resultType = resultType;
+    proposal.graph.attributes = attributes;
+    proposal.graph.operands.assign(operands.begin(), operands.end());
+    for (unsigned operandIndex = 0; operandIndex < operands.size();
+         ++operandIndex)
+      for (unsigned reachable : operandReachableCopies[operandIndex])
+        if (!llvm::is_contained(proposal.graph.reachableOperatorIds, reachable))
+          proposal.graph.reachableOperatorIds.push_back(reachable);
+    if (!isTerminalOperation(operationName))
+      proposal.graph.reachableOperatorIds.push_back(kS3SelfIdSentinel);
+    llvm::sort(proposal.graph.reachableOperatorIds);
+    proposal.graph.operatorSize = proposal.graph.reachableOperatorIds.size();
+    proposal.graph.canonicalKey =
+        makeKey(keyOperationName, resultType, attributes, operands);
+    proposal.key = proposal.graph.canonicalKey;
+    proposal.keyStringBuilt = true;
+    const bool deferSemanticValidation =
+        (useOperandQuotient || useFinalLayerSemanticQuotient) &&
+        !options.schemaReachabilityOnly &&
+        proposal.graph.operatorSize == partitionOperatorSize &&
+        (partitionOperatorSize == spec.bounds.maxNodes ||
+         options.recordFinalLayerOperandFrontier) &&
+        (options.semanticValidationJobs > 1 ||
+         options.recordFinalLayerOperandFrontier);
+    const bool needsSemanticDenotation =
+        !deferSemanticValidation &&
+        (((useOperandQuotient || useSemanticFrontierCatalog) &&
+          proposal.graph.operatorSize < spec.bounds.maxNodes) ||
+         (useFinalLayerSemanticQuotient &&
+          proposal.graph.operatorSize == spec.bounds.maxNodes));
+    if (needsSemanticDenotation) {
+      const TTOpSemantics *definition =
+          options.semantics->lookup(proposal.graph.operationName);
+      if (!definition || !denotationAvailable ||
+          operandDenotations.size() != operands.size()) {
+        proposal.denotationFailed = true;
+        return proposal;
+      }
+      Builder semanticBuilder(proposal.graph.resultType.getContext());
+      SmallVector<NamedAttribute, 8> semanticAttributes;
+      if (proposal.graph.attributes)
+        semanticAttributes.append(proposal.graph.attributes.begin(),
+                                  proposal.graph.attributes.end());
+      semanticAttributes.push_back(semanticBuilder.getNamedAttr(
+          "ags.result_type", TypeAttr::get(proposal.graph.resultType)));
+      GraphExprNode node = GraphExprNode::create(
+          proposal.graph.resultType.getContext(), proposal.graph.operationName,
+          proposal.graph.operands, semanticAttributes);
+      FailureOr<TensorDenotation> denotation =
+          definition->denote(node, operandDenotations);
+      if (failed(denotation)) {
+        proposal.denotationFailed = true;
+        return proposal;
+      }
+      if (proposal.graph.operatorSize < spec.bounds.maxNodes)
+        proposal.normalizedDenotation =
+            options.normalizer->normalize(*denotation).denotation;
+      if (useFinalLayerSemanticQuotient &&
+          proposal.graph.operatorSize == spec.bounds.maxNodes)
+        proposal.finalLayerDenotation = *denotation;
+    }
+    if (useFinalLayerSemanticQuotient && proposal.finalLayerDenotation &&
+        proposal.graph.operatorSize == spec.bounds.maxNodes &&
+        !proposal.abstractSignature)
+      proposal.abstractSignature = buildAbstractSemanticSignature(
+          proposal.graph.resultType, *proposal.finalLayerDenotation);
+    if (useFinalLayerSemanticQuotient && proposal.finalLayerDenotation &&
+        proposal.graph.operatorSize == spec.bounds.maxNodes &&
+        !proposal.normalizedDenotation)
+      proposal.normalizedDenotation =
+          options.normalizer->normalize(*proposal.finalLayerDenotation)
+              .denotation;
+    return proposal;
+  };
+
+  auto acceptCandidate = [&](CandidateProposal proposal,
+                             bool *accepted) -> bool {
     if (accepted)
       *accepted = false;
     if (shouldStop())
       return false;
-    std::string key =
-        makeKey(keyOperationName, resultType, attributes, operands);
-    if (auto existing = emittedGraphIds.find(key);
-        existing != emittedGraphIds.end()) {
-      ++result.exactDuplicates;
-      if (candidateSchema) {
-        std::unique_ptr<CandidateSchemaList> &schemas =
-            schemasByGraph[existing->second];
-        if (!schemas)
-          schemas = std::make_unique<CandidateSchemaList>();
-        if (!llvm::is_contained(*schemas, candidateSchema))
-          schemas->push_back(candidateSchema);
+    if (emittedKeyHashes.contains(proposal.keyHash)) {
+      if (auto existing = emittedGraphIds.find(proposal.key);
+          existing != emittedGraphIds.end()) {
+        ++result.exactDuplicates;
+        if (proposal.candidateSchema) {
+          std::unique_ptr<CandidateSchemaList> &schemas =
+              schemasByGraph[existing->second];
+          if (!schemas)
+            schemas = std::make_unique<CandidateSchemaList>();
+          if (!llvm::is_contained(*schemas, proposal.candidateSchema))
+            schemas->push_back(proposal.candidateSchema);
+        }
+        if (accepted)
+          *accepted = true;
+        return true;
       }
-      if (accepted)
-        *accepted = true;
-      return true;
     }
     if (result.graphs.size() >= options.maxGraphs) {
       result.hitGraphLimit = true;
       return false;
     }
-    OfflineTypedGraph graph;
-    graph.id = result.graphs.size();
-    graph.operationName = operationName.str();
-    graph.effectKind = effectKind;
-    graph.resultType = resultType;
-    graph.attributes = attributes;
-    graph.operands.assign(operands.begin(), operands.end());
-    for (unsigned operandId : operands) {
-      assert(operandId < result.graphs.size() &&
-             "operand must precede its DAG user");
-      for (unsigned reachable :
-           result.graphs[operandId].reachableOperatorIds)
-        if (!llvm::is_contained(graph.reachableOperatorIds, reachable))
-          graph.reachableOperatorIds.push_back(reachable);
-    }
-    if (!isTerminalOperation(operationName))
-      graph.reachableOperatorIds.push_back(graph.id);
-    llvm::sort(graph.reachableOperatorIds);
-    graph.operatorSize = graph.reachableOperatorIds.size();
-    graph.canonicalKey = std::move(key);
+    emittedKeyHashes.insert(proposal.keyHash);
     if (exceedsEffectfulNodeBound(
-            ArrayRef<unsigned>(graph.reachableOperatorIds).drop_back(
-                isTerminalOperation(operationName) ? 0 : 1),
-            isTerminalOperation(operationName)
+            ArrayRef<unsigned>(proposal.graph.reachableOperatorIds).drop_back(
+                isTerminalOperation(proposal.graph.operationName) ? 0 : 1),
+            isTerminalOperation(proposal.graph.operationName)
                 ? TTIRCandidateEffectKind::Pure
-                : effectKind))
+                : proposal.graph.effectKind))
       return true;
-
-    std::optional<TensorDenotation> normalizedDenotation;
-    std::optional<TensorDenotation> finalLayerDenotation;
-    const bool deferSemanticValidation =
-        useOperandQuotient && !options.schemaReachabilityOnly &&
-        graph.operatorSize == spec.bounds.maxNodes &&
-        (options.semanticValidationJobs > 1 ||
-         options.recordFinalLayerOperandFrontier);
-    const bool needsSemanticDenotation =
-        (useOperandQuotient || useSemanticFrontierCatalog) &&
-        !deferSemanticValidation &&
-        (graph.operatorSize < spec.bounds.maxNodes ||
-         useFinalLayerSemanticQuotient);
-    if (needsSemanticDenotation) {
-      const TTOpSemantics *definition =
-          options.semantics->lookup(graph.operationName);
-      SmallVector<TensorDenotation, 4> operandDenotations;
-      bool denotationAvailable = definition != nullptr;
-      for (unsigned operandId : graph.operands) {
-        if (operandId >= quotientDenotations.size() ||
-            !quotientDenotations[operandId]) {
-          denotationAvailable = false;
-          break;
-        }
-        operandDenotations.push_back(
-            denotationStorage.materialize(*quotientDenotations[operandId]));
-      }
-      if (!denotationAvailable) {
-        ++result.rejectedBySemantics;
+    if (spec.bounds.finalLayerPartitionCount > 1 &&
+        partitionOperatorSize == spec.bounds.maxNodes &&
+        proposal.graph.operatorSize == partitionOperatorSize &&
+        proposal.graph.operands.empty()) {
+      const std::string partitionPrefix =
+          makeKey(StringRef(proposal.keyOperationName),
+                  proposal.graph.resultType, proposal.graph.attributes, {});
+      if (getFinalLayerPartition(partitionPrefix, {},
+                                 spec.bounds.finalLayerPartitionCount) !=
+          spec.bounds.finalLayerPartitionIndex) {
+        ++result.finalLayerPartitionPrefixesPruned;
         return true;
       }
-      Builder semanticBuilder(graph.resultType.getContext());
-      SmallVector<NamedAttribute, 8> semanticAttributes;
-      if (graph.attributes)
-        semanticAttributes.append(graph.attributes.begin(),
-                                  graph.attributes.end());
-      semanticAttributes.push_back(semanticBuilder.getNamedAttr(
-          "ags.result_type", TypeAttr::get(graph.resultType)));
-      GraphExprNode node = GraphExprNode::create(
-          graph.resultType.getContext(), graph.operationName, graph.operands,
-          semanticAttributes);
-      FailureOr<TensorDenotation> denotation =
-          definition->denote(node, operandDenotations);
-      if (failed(denotation)) {
-        ++result.rejectedBySemantics;
-        return true;
-      }
-      if (graph.operatorSize < spec.bounds.maxNodes)
-        normalizedDenotation =
-            options.normalizer->normalize(*denotation).denotation;
-      if (useFinalLayerSemanticQuotient &&
-          graph.operatorSize == spec.bounds.maxNodes)
-        finalLayerDenotation = *denotation;
     }
-
+    if (!mayExtendFromSchemaClosure(proposal.graph)) {
+      ++result.semanticFrontierCatalogPruned;
+      if (accepted)
+        *accepted = true;
+      return true;
+    }
+    if (proposal.denotationFailed) {
+      ++result.rejectedBySemantics;
+      // The former addGraph body left `accepted` false when the denotation
+      // was unavailable or the semantic denote failed, so the schema is not
+      // realized at the call sites. Mirror that exactly.
+      return true;
+    }
     // In semantic-frontier mode, intermediate syntactic spellings are not
     // part of the retained catalog once an earlier expansion representative
-    // has already been proved equivalent.  This check happens before the
-    // graph is appended to `result.graphs`, so it bounds both catalog memory
-    // and the number of graph records that later prefix/RuleDB stages must
-    // carry.  The mode is deliberately restricted to pure, materializable
-    // nodes; compiler actions, proof-only nodes, and terminal symbols keep
-    // their full records even when their value denotations coincide.
-    if (useSemanticFrontierCatalog && normalizedDenotation &&
-        graph.operatorSize > 0 &&
-        graph.operatorSize < spec.bounds.maxNodes &&
-        graph.effectKind == TTIRCandidateEffectKind::Pure &&
-        (!graph.attributes ||
-         (!graph.attributes.get(kCompilerActionAttr) &&
-          !graph.attributes.get(kModuleAttributePatchAttr) &&
-          !graph.attributes.get(kProofOnlyAttr)))) {
-      const uint64_t semanticKey =
-          getQuotientBucket(graph.resultType, *normalizedDenotation);
+    // has already been proved equivalent.
+    if (useSemanticFrontierCatalog && proposal.normalizedDenotation &&
+        proposal.graph.operatorSize > 0 &&
+        proposal.graph.operatorSize < spec.bounds.maxNodes &&
+        proposal.graph.effectKind == TTIRCandidateEffectKind::Pure &&
+        (!proposal.graph.attributes ||
+         (!proposal.graph.attributes.get(kCompilerActionAttr) &&
+          !proposal.graph.attributes.get(kModuleAttributePatchAttr) &&
+          !proposal.graph.attributes.get(kProofOnlyAttr)))) {
+      const uint64_t semanticKey = getQuotientBucket(
+          proposal.graph.resultType, *proposal.normalizedDenotation);
       auto representatives = quotientClasses.find(semanticKey);
       if (representatives != quotientClasses.end()) {
         SemanticEquivalenceOracle oracle(*options.normalizer);
+        constexpr size_t kMaxFrontierProofComparisons = 8;
+        size_t proofComparisons = 0;
         for (unsigned representative : representatives->second) {
           if (representative >= quotientDenotations.size() ||
               !quotientDenotations[representative])
@@ -1216,7 +1602,16 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
           TensorDenotation representativeDenotation =
               denotationStorage.materialize(
                   *quotientDenotations[representative]);
-          if (!oracle.compareNormalized(*normalizedDenotation,
+          if (structurallyEqualDenotations(*proposal.normalizedDenotation,
+                                           representativeDenotation)) {
+            ++result.semanticFrontierCatalogPruned;
+            if (accepted)
+              *accepted = true;
+            return true;
+          }
+          if (proofComparisons++ >= kMaxFrontierProofComparisons)
+            break;
+          if (!oracle.compareNormalized(*proposal.normalizedDenotation,
                                         representativeDenotation)
                    .isProved())
             continue;
@@ -1227,26 +1622,24 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
         }
       }
     }
-
-    if (useFinalLayerSemanticQuotient && finalLayerDenotation &&
-        graph.operatorSize == spec.bounds.maxNodes) {
-      AbstractSemanticSignature signature =
-          buildAbstractSemanticSignature(graph.resultType,
-                                         *finalLayerDenotation);
+    if (useFinalLayerSemanticQuotient && proposal.abstractSignature &&
+        proposal.finalLayerDenotation &&
+        proposal.graph.operatorSize == spec.bounds.maxNodes) {
       SmallVector<unsigned, 2> &representatives =
-          finalLayerAbstractSignatureClasses[signature.getBucketHash()];
+          finalLayerAbstractSignatureClasses[proposal.abstractSignature
+                                                 ->getBucketHash()];
       for (unsigned representative : representatives) {
         if (representative >= finalLayerAbstractSignatures.size() ||
             !finalLayerAbstractSignatures[representative] ||
             !finalLayerAbstractSignatures[representative]
-                 ->structurallyEquals(signature) ||
+                 ->structurallyEquals(*proposal.abstractSignature) ||
             representative >= finalLayerRawDenotations.size() ||
             !finalLayerRawDenotations[representative])
           continue;
         TensorDenotation representativeDenotation =
             denotationStorage.materialize(
                 *finalLayerRawDenotations[representative]);
-        if (!structurallyEqualDenotations(*finalLayerDenotation,
+        if (!structurallyEqualDenotations(*proposal.finalLayerDenotation,
                                           representativeDenotation))
           continue;
         ++result.finalLayerAbstractSignaturePruned;
@@ -1256,16 +1649,10 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
         return true;
       }
     }
-
-    if (useFinalLayerSemanticQuotient && finalLayerDenotation &&
-        graph.operatorSize == spec.bounds.maxNodes && !normalizedDenotation)
-      normalizedDenotation =
-          options.normalizer->normalize(*finalLayerDenotation).denotation;
-
-    if (useFinalLayerSemanticQuotient && normalizedDenotation &&
-        graph.operatorSize == spec.bounds.maxNodes) {
-      const uint64_t semanticKey =
-          getQuotientBucket(graph.resultType, *normalizedDenotation);
+    if (useFinalLayerSemanticQuotient && proposal.normalizedDenotation &&
+        proposal.graph.operatorSize == spec.bounds.maxNodes) {
+      const uint64_t semanticKey = getQuotientBucket(
+          proposal.graph.resultType, *proposal.normalizedDenotation);
       SmallVector<unsigned, 2> &representatives =
           finalLayerQuotientClasses[semanticKey];
       SemanticEquivalenceOracle oracle(*options.normalizer);
@@ -1273,14 +1660,10 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
         if (representative >= quotientDenotations.size() ||
             !quotientDenotations[representative])
           continue;
-        TensorDenotation representativeDenotation = denotationStorage.materialize(
-            *quotientDenotations[representative]);
-        // Normalization may canonicalize distinct raw spellings into the
-        // same expression DAG even when their raw abstract signatures differ.
-        // Prove that cheap structural case before entering the considerably
-        // more expensive semantic oracle.  This is exact: the oracle remains
-        // the fallback for structurally different normalized denotations.
-        if (structurallyEqualDenotations(*normalizedDenotation,
+        TensorDenotation representativeDenotation =
+            denotationStorage.materialize(
+                *quotientDenotations[representative]);
+        if (structurallyEqualDenotations(*proposal.normalizedDenotation,
                                          representativeDenotation)) {
           ++result.finalLayerNormalizedStructuralPruned;
           ++result.finalLayerSemanticQuotientPruned;
@@ -1289,44 +1672,61 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
           return true;
         }
         SemanticProofResult proof = oracle.compareNormalized(
-            *normalizedDenotation, representativeDenotation);
+            *proposal.normalizedDenotation, representativeDenotation);
         if (!proof.isProved())
           continue;
         ++result.finalLayerSemanticQuotientPruned;
-        // The schema has a semantically valid representative even though this
-        // particular spelling was omitted from the compressed catalog.
         if (accepted)
           *accepted = true;
         return true;
       }
     }
-
-    result.graphs.push_back(std::move(graph));
+    const bool partitionOwner = ownsCurrentPartitionBoundary(proposal.graph);
+    proposal.graph.id = result.graphs.size();
+    if (!isTerminalOperation(proposal.graph.operationName))
+      for (unsigned &reachable : proposal.graph.reachableOperatorIds)
+        if (reachable == kS3SelfIdSentinel)
+          reachable = proposal.graph.id;
+    result.graphs.push_back(std::move(proposal.graph));
+    if (reachableOffsets.empty())
+      reachableOffsets.push_back(0);
+    effectKindColumn.push_back(static_cast<uint8_t>(
+        result.graphs.back().effectKind));
+    reachableFlat.insert(reachableFlat.end(),
+                         result.graphs.back().reachableOperatorIds.begin(),
+                         result.graphs.back().reachableOperatorIds.end());
+    reachableOffsets.push_back(reachableFlat.size());
     emittedGraphIds.try_emplace(result.graphs.back().canonicalKey,
                                 result.graphs.back().id);
     if (accepted)
       *accepted = true;
-    ++emittedByOperation[operationName];
+    ++emittedByOperation[proposal.graph.operationName];
     operandFrontier.push_back(true);
+    partitionExpansionOwner.push_back(partitionOwner ? 1 : 0);
     quotientDenotations.push_back(nullptr);
     finalLayerAbstractSignatures.push_back(std::nullopt);
     finalLayerRawDenotations.push_back(nullptr);
     schemasByGraph.push_back(nullptr);
-    if (candidateSchema) {
+    if (proposal.candidateSchema) {
       schemasByGraph.back() = std::make_unique<CandidateSchemaList>();
-      schemasByGraph.back()->push_back(candidateSchema);
+      schemasByGraph.back()->push_back(proposal.candidateSchema);
     }
+    const bool deferSemanticValidation =
+        (useOperandQuotient || useFinalLayerSemanticQuotient) &&
+        !options.schemaReachabilityOnly &&
+        result.graphs.back().operatorSize == partitionOperatorSize &&
+        (partitionOperatorSize == spec.bounds.maxNodes ||
+         options.recordFinalLayerOperandFrontier) &&
+        (options.semanticValidationJobs > 1 ||
+         options.recordFinalLayerOperandFrontier);
     if (deferSemanticValidation)
       pendingFinalSemanticValidation.push_back(result.graphs.back().id);
-    // Quotient denotations are needed only for graphs that can become an
-    // operand of a later layer. Computing them for the final layer cannot
-    // prune any expansion and dominates broad depth-1 universes.
     if ((useOperandQuotient || useSemanticFrontierCatalog) &&
-        normalizedDenotation &&
+        proposal.normalizedDenotation &&
         result.graphs.back().operatorSize < spec.bounds.maxNodes) {
       const OfflineTypedGraph &added = result.graphs.back();
       uint64_t semanticKey =
-          getQuotientBucket(added.resultType, *normalizedDenotation);
+          getQuotientBucket(added.resultType, *proposal.normalizedDenotation);
       SmallVector<unsigned, 2> &representatives =
           quotientClasses[semanticKey];
       if (useOperandQuotient) {
@@ -1338,7 +1738,7 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
               denotationStorage.materialize(
                   *quotientDenotations[representative]);
           SemanticProofResult proof = oracle.compare(
-              *normalizedDenotation, representativeDenotation);
+              *proposal.normalizedDenotation, representativeDenotation);
           if (!proof.isProved())
             continue;
           operandFrontier[added.id] = false;
@@ -1350,33 +1750,111 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
         representatives.push_back(added.id);
         ++result.exactQuotientClassesBySize[added.operatorSize];
         quotientDenotations[added.id] =
-            denotationStorage.store(*normalizedDenotation);
+            denotationStorage.store(*proposal.normalizedDenotation);
       }
     }
-    if (useFinalLayerSemanticQuotient && normalizedDenotation &&
+    if (useFinalLayerSemanticQuotient && proposal.normalizedDenotation &&
         result.graphs.back().operatorSize == spec.bounds.maxNodes) {
       const OfflineTypedGraph &added = result.graphs.back();
-      const uint64_t semanticKey =
-          getQuotientBucket(added.resultType, *normalizedDenotation);
+      const uint64_t semanticKey = getQuotientBucket(
+          added.resultType, *proposal.normalizedDenotation);
       finalLayerQuotientClasses[semanticKey].push_back(added.id);
       quotientDenotations[added.id] =
-          denotationStorage.store(*normalizedDenotation);
+          denotationStorage.store(*proposal.normalizedDenotation);
       ++result.exactQuotientClassesBySize[added.operatorSize];
     }
-    if (useFinalLayerSemanticQuotient && finalLayerDenotation &&
+    if (useFinalLayerSemanticQuotient && proposal.finalLayerDenotation &&
         result.graphs.back().operatorSize == spec.bounds.maxNodes) {
-      AbstractSemanticSignature signature =
-          buildAbstractSemanticSignature(result.graphs.back().resultType,
-                                         *finalLayerDenotation);
-      finalLayerAbstractSignatureClasses[signature.getBucketHash()].push_back(
-          result.graphs.back().id);
+      finalLayerAbstractSignatureClasses[proposal.abstractSignature
+                                             ->getBucketHash()]
+          .push_back(result.graphs.back().id);
       finalLayerAbstractSignatures[result.graphs.back().id] =
-          std::move(signature);
+          std::move(*proposal.abstractSignature);
       finalLayerRawDenotations[result.graphs.back().id] =
-          denotationStorage.store(*finalLayerDenotation);
+          denotationStorage.store(*proposal.finalLayerDenotation);
     }
     ++result.graphCountBySize[result.graphs.back().operatorSize];
     return true;
+  };
+
+  // Serial path: compose the two halves inline on one thread, preserving the
+  // original addGraph behavior exactly.
+  auto addGraph = [&](StringRef operationName,
+                      TTIRCandidateEffectKind effectKind, Type resultType,
+                      DictionaryAttr attributes, ArrayRef<unsigned> operands,
+                      StringRef keyOperationName, bool *accepted = nullptr,
+                      const TTIRCandidateOpSchema *candidateSchema =
+                          nullptr) -> bool {
+    if (accepted)
+      *accepted = false;
+    if (shouldStop())
+      return false;
+    SmallVector<SmallVector<unsigned, 8>, 4> operandReachableCopies;
+    for (unsigned operandId : operands) {
+      assert(operandId < result.graphs.size() &&
+             "operand must precede its DAG user");
+      SmallVector<unsigned, 8> copy(
+          result.graphs[operandId].reachableOperatorIds.begin(),
+          result.graphs[operandId].reachableOperatorIds.end());
+      operandReachableCopies.push_back(std::move(copy));
+    }
+    bool denotationAvailable = true;
+    SmallVector<TensorDenotation, 4> operandDenotationCopies;
+    // Predict the operatorSize the generation half will build (union of the
+    // operand reachable sets, plus the self slot for non-terminal ops) so the
+    // denotation predicate here matches generateCandidate exactly.
+    unsigned predictedSize = 0;
+    {
+      SmallVector<unsigned, 16> merged;
+      for (const SmallVector<unsigned, 8> &reachable : operandReachableCopies)
+        for (unsigned id : reachable)
+          if (!llvm::is_contained(merged, id))
+            merged.push_back(id);
+      if (!isTerminalOperation(operationName))
+        merged.push_back(kS3SelfIdSentinel);
+      predictedSize = merged.size();
+    }
+    const bool deferSemanticValidationPredicted =
+        (useOperandQuotient || useFinalLayerSemanticQuotient) &&
+        !options.schemaReachabilityOnly &&
+        predictedSize == partitionOperatorSize &&
+        (partitionOperatorSize == spec.bounds.maxNodes ||
+         options.recordFinalLayerOperandFrontier) &&
+        (options.semanticValidationJobs > 1 ||
+         options.recordFinalLayerOperandFrontier);
+    const bool needsSemanticDenotation =
+        !deferSemanticValidationPredicted &&
+        (((useOperandQuotient || useSemanticFrontierCatalog) &&
+          predictedSize < spec.bounds.maxNodes) ||
+         (useFinalLayerSemanticQuotient &&
+          predictedSize == spec.bounds.maxNodes));
+    if (needsSemanticDenotation) {
+      const TTOpSemantics *definition =
+          options.semantics->lookup(operationName);
+      denotationAvailable = definition != nullptr;
+      for (unsigned operandId : operands) {
+        if (operandId >= quotientDenotations.size() ||
+            !quotientDenotations[operandId]) {
+          if (!ensureQuotientDenotation ||
+              !ensureQuotientDenotation(operandId)) {
+            denotationAvailable = false;
+            break;
+          }
+        }
+        if (operandId >= quotientDenotations.size() ||
+            !quotientDenotations[operandId]) {
+          denotationAvailable = false;
+          break;
+        }
+        operandDenotationCopies.push_back(
+            denotationStorage.materialize(*quotientDenotations[operandId]));
+      }
+    }
+    CandidateProposal proposal = generateCandidate(
+        operationName, effectKind, resultType, attributes, operands,
+        keyOperationName, operandReachableCopies, denotationAvailable,
+        operandDenotationCopies, candidateSchema);
+    return acceptCandidate(std::move(proposal), accepted);
   };
 
   OfflineEnumerationPrefixCache *prefixCache = options.prefixCache;
@@ -1384,11 +1862,6 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
     if (options.schemaReachabilityOnly) {
       result.unsupportedUniverseFeatures.push_back(
           "enumeration prefix cache is incompatible with schema-only mode");
-      return result;
-    }
-    if (useSemanticFrontierCatalog) {
-      result.unsupportedUniverseFeatures.push_back(
-          "semantic frontier catalog is incompatible with prefix cache");
       return result;
     }
     if (prefixCache->maximumOperatorSize >= spec.bounds.maxNodes) {
@@ -1420,8 +1893,43 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
     else
       result.graphs = prefixCache->graphs;
     quotientDenotations.resize(result.graphs.size());
+    // Prefix graphs precede the final-layer roots, so keep the per-graph
+    // semantic-signature side tables indexable when a final-only quotient
+    // appends new graphs after replaying the cache.
+    finalLayerAbstractSignatures.resize(result.graphs.size());
+    finalLayerRawDenotations.resize(result.graphs.size());
+    denotationInProgress.assign(result.graphs.size(), 0);
     operandFrontier.assign(prefixCache->operandFrontier.begin(),
                            prefixCache->operandFrontier.end());
+    partitionExpansionOwner.resize(result.graphs.size(), 1);
+    effectKindColumn.reserve(result.graphs.size());
+    reachableOffsets.reserve(result.graphs.size() + 1);
+    reachableOffsets.push_back(0);
+    for (const OfflineTypedGraph &graph : result.graphs) {
+      effectKindColumn.push_back(static_cast<uint8_t>(graph.effectKind));
+      reachableFlat.insert(reachableFlat.end(),
+                           graph.reachableOperatorIds.begin(),
+                           graph.reachableOperatorIds.end());
+      reachableOffsets.push_back(reachableFlat.size());
+    }
+    const unsigned cachedPartitionOperatorSize =
+        prefixCache->partitionMetadataPresent
+            ? prefixCache->partitionOperatorSize
+            : partitionOperatorSize;
+    const unsigned cachedPartitionCount =
+        prefixCache->partitionMetadataPresent
+            ? prefixCache->partitionCount
+            : spec.bounds.finalLayerPartitionCount;
+    const unsigned cachedPartitionIndex =
+        prefixCache->partitionMetadataPresent
+            ? prefixCache->partitionIndex
+            : spec.bounds.finalLayerPartitionIndex;
+    for (const OfflineTypedGraph &graph : result.graphs)
+      partitionExpansionOwner[graph.id] =
+          ownsPartitionBoundary(graph, cachedPartitionOperatorSize,
+                                cachedPartitionCount, cachedPartitionIndex)
+              ? 1
+              : 0;
     result.reusedPrefixOperandFrontierGraphCount =
         llvm::count(operandFrontier, true);
     result.operandQuotientPruned += llvm::count(operandFrontier, false);
@@ -1442,7 +1950,13 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       ++result.graphCountBySize[graph.operatorSize];
     }
 
-    if (useOperandQuotient) {
+    // Semantic-frontier mode also needs denotations for cached prefix
+    // operands.  Replay them eagerly when lazy replay is disabled so the
+    // caller can use semanticValidationJobs to parallelize the expensive
+    // prefix denotation pass instead of recomputing the chain serially while
+    // walking the next layer.
+    if ((useOperandQuotient || useSemanticFrontierCatalog) &&
+        !options.lazyPrefixSemanticReplay) {
       SemanticEquivalenceOracle oracle(*options.normalizer);
       std::vector<std::vector<unsigned>> graphsByOperatorSize(
           prefixCache->maximumOperatorSize + 1);
@@ -1534,23 +2048,100 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                 continue;
               // A monotonically strengthened semantic normalizer can prove
               // two representatives equivalent even though the older prefix
-              // cache retained both.  Keeping that older frontier is a safe
-              // over-approximation: it may enumerate redundant candidates,
-              // but it cannot omit a graph.  Do not compact it here because
-              // stable graph ids are required to replay the proof-progress
-              // cache produced with that prefix.
+              // cache retained both.  Keep the graph ID for deterministic
+              // replay, but share the immutable denotation storage so a
+              // large prefix does not retain one copy per spelling.
               duplicatesCachedRepresentative = true;
+              quotientDenotations[graph.id] =
+                  quotientDenotations[representative];
               break;
             }
             if (!duplicatesCachedRepresentative)
               ++result.exactQuotientClassesBySize[graph.operatorSize];
             if (!duplicatesCachedRepresentative)
               representatives.push_back(graph.id);
-            quotientDenotations[graph.id] =
-                denotationStorage.store(normalizedDenotation);
+            if (!duplicatesCachedRepresentative)
+              quotientDenotations[graph.id] =
+                  denotationStorage.store(normalizedDenotation);
           }
         }
       }
+    }
+  }
+
+  if (options.lazyPrefixSemanticReplay ||
+      (useFinalLayerSemanticQuotient && !useOperandQuotient)) {
+    const bool canReplayNormalizedPrefix =
+        options.lazyPrefixSemanticReplay && prefixCache &&
+        (useOperandQuotient || useSemanticFrontierCatalog) &&
+        !useFinalLayerSemanticQuotient;
+    const bool canReplayRawPrefix =
+        useFinalLayerSemanticQuotient && !useOperandQuotient;
+    if ((!canReplayNormalizedPrefix && !canReplayRawPrefix) ||
+        (options.lazyPrefixSemanticReplay && !prefixCache)) {
+      result.unsupportedUniverseFeatures.push_back(
+          "lazy prefix semantic replay requires a compatible prefix, or "
+          "final-layer semantic quotient raw replay");
+    } else {
+      ensureQuotientDenotation = [&](unsigned graphId) {
+        if (graphId >= result.graphs.size())
+          return false;
+        // A final-only semantic quotient can be requested without a prefix
+        // cache.  In that mode terminal graphs are created before their first
+        // recursive raw-denotation replay, so the in-progress guard has not
+        // been sized by prefix loading.  Grow it lazily while the graph IDs
+        // are still stable; prefix-backed runs already have this exact size.
+        if (denotationInProgress.size() < result.graphs.size())
+          denotationInProgress.resize(result.graphs.size(), 0);
+        if (graphId < quotientDenotations.size() &&
+            quotientDenotations[graphId])
+          return true;
+        if (graphId >= denotationInProgress.size() ||
+            denotationInProgress[graphId])
+          return false;
+        denotationInProgress[graphId] = 1;
+        const OfflineTypedGraph &graph = result.graphs[graphId];
+        const TTOpSemantics *definition =
+            options.semantics->lookup(graph.operationName);
+        bool available = definition != nullptr;
+        SmallVector<TensorDenotation, 4> operandDenotations;
+        if (available) {
+          for (unsigned operandId : graph.operands) {
+            if (!ensureQuotientDenotation(operandId)) {
+              available = false;
+              break;
+            }
+            operandDenotations.push_back(denotationStorage.materialize(
+                *quotientDenotations[operandId]));
+          }
+        }
+        if (available) {
+          Builder semanticBuilder(graph.resultType.getContext());
+          SmallVector<NamedAttribute, 8> semanticAttributes;
+          if (graph.attributes)
+            semanticAttributes.append(graph.attributes.begin(),
+                                      graph.attributes.end());
+          semanticAttributes.push_back(semanticBuilder.getNamedAttr(
+              "ags.result_type", TypeAttr::get(graph.resultType)));
+          GraphExprNode node = GraphExprNode::create(
+              graph.resultType.getContext(), graph.operationName,
+              graph.operands, semanticAttributes);
+          FailureOr<TensorDenotation> denotation =
+              definition->denote(node, operandDenotations);
+          if (succeeded(denotation)) {
+            TensorDenotation stored =
+                canReplayRawPrefix
+                    ? *denotation
+                    : options.normalizer->normalize(*denotation).denotation;
+            quotientDenotations[graphId] =
+                denotationStorage.store(stored);
+            denotationInProgress[graphId] = 0;
+            return true;
+          }
+        }
+        denotationInProgress[graphId] = 0;
+        return false;
+      };
     }
   }
 
@@ -1681,6 +2272,30 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       if (cachedSchemas.contains(getCandidateSchemaKey(*schema)))
         realizedSchemas.insert(schema);
   }
+
+  // S3 pipeline state. Workers run only the pure generation half; the
+  // producer thread drains the futures in submission order and replays the
+  // accept half, so emission order and every artifact hash stay identical to
+  // the serial schedule.  Only honored with an unlimited graph budget: the
+  // serial path exits mid-layer on hitGraphLimit while the pipeline can only
+  // observe it at the drain, so a finite budget would diverge.
+  const bool pipelineActive =
+      options.parallelCandidateGeneration && !options.schemaReachabilityOnly &&
+      options.semantics && options.normalizer &&
+      options.maxGraphs == std::numeric_limits<unsigned>::max();
+  std::unique_ptr<CandidateGenerationPool> generationPipeline;
+  std::queue<std::future<CandidateProposal>> pendingProposals;
+  constexpr size_t kS3PipelineWindow = 4096;
+  auto drainOneProposal = [&]() {
+    std::future<CandidateProposal> future = std::move(pendingProposals.front());
+    pendingProposals.pop();
+    CandidateProposal proposal = future.get();
+    const TTIRCandidateOpSchema *candidateSchema = proposal.candidateSchema;
+    bool acceptedFlag = false;
+    acceptCandidate(std::move(proposal), &acceptedFlag);
+    if (acceptedFlag && candidateSchema)
+      realizedSchemas.insert(candidateSchema);
+  };
 
   if (options.schemaReachabilityOnly) {
     // A reachability audit needs one finite, well-typed witness per schema;
@@ -1845,6 +2460,24 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       prefixCache ? prefixCache->maximumOperatorSize + 1 : 1;
   for (unsigned size = firstEnumeratedSize; size <= spec.bounds.maxNodes;
        ++size) {
+    if (!prefixSetupLatched) {
+      prefixSetupNs = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - prefixSetupStart)
+              .count());
+      prefixSetupLatched = true;
+    }
+    llvm::errs() << "[ags-enum] layer_enter size=" << size << " graphs="
+                 << result.graphs.size() << " wall_s="
+                 << std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() -
+                        enumerationStartTime)
+                        .count()
+                 << " add_graph_s="
+                 << static_cast<double>(candidateBuildNs) / 1e9
+                 << " prefix_setup_s="
+                 << static_cast<double>(prefixSetupNs) / 1e9
+                 << "\n";
     // Snapshot the previous layers. Every operand of a size-N root contains
     // at most N-1 distinct operators, while repeated operands may share the
     // same reachable nodes. This is a DAG bound, not a tree-size partition.
@@ -1853,7 +2486,11 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
     availableOperands.reserve(availableCount);
     std::vector<uint8_t> isAvailableOperand(availableCount, 0);
     for (unsigned graphId = 0; graphId < availableCount; ++graphId)
-      if (!useOperandQuotient || operandFrontier[graphId]) {
+      if ((!useOperandQuotient || operandFrontier[graphId]) &&
+          (partitionExpansionOwner[graphId] ||
+           result.graphs[graphId].operatorSize != partitionOperatorSize ||
+           size > partitionOperatorSize ||
+           spec.bounds.finalLayerPartitionCount <= 1)) {
         availableOperands.push_back(graphId);
         isAvailableOperand[graphId] = 1;
       }
@@ -1869,6 +2506,82 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       iterator->second.push_back(graphId);
       if (result.graphs[graphId].reachableOperatorIds.empty())
         availableTerminalOperandsByType[type].push_back(graphId);
+    }
+    const bool useFinalLayerOperandPartition =
+        !options.schemaReachabilityOnly &&
+        spec.bounds.finalLayerPartitionCount > 1 &&
+        (size > partitionOperatorSize ||
+         (size == partitionOperatorSize &&
+          partitionOperatorSize == spec.bounds.maxNodes));
+    // The historical first/second-operand domain filters use independent
+    // hash keys and are only a safe shortcut at the boundary layer. Above
+    // the boundary, operand assignment is fail-first and those filters can
+    // reject a tuple before its complete root partition is known. The final
+    // tuple check below is the authoritative disjointness test there.
+    const bool useIncrementalFinalLayerOperandPartition =
+        useFinalLayerOperandPartition && size == partitionOperatorSize;
+    std::vector<uint8_t> finalLayerOperandPartitionOwner(availableCount, 0);
+    llvm::DenseMap<Type, SmallVector<unsigned, 8>>
+        partitionedAvailableOperandsByType;
+    std::vector<uint8_t> binaryFirstPartitionOwner(availableCount, 0);
+    std::vector<uint8_t> binarySecondPartitionOwner(availableCount, 0);
+    llvm::DenseMap<Type, SmallVector<unsigned, 8>>
+        binaryFirstAvailableOperandsByType;
+    llvm::DenseMap<Type, SmallVector<unsigned, 8>>
+        binarySecondAvailableOperandsByType;
+    unsigned binaryPartitionFactor = 0;
+    if (useIncrementalFinalLayerOperandPartition) {
+      const StringRef partitionKey = "ags-final-layer-first-operand";
+      for (const auto &[type, typedOperands] : availableOperandsByType) {
+        SmallVector<unsigned, 8> &partitioned =
+            partitionedAvailableOperandsByType[type];
+        for (unsigned graphId : typedOperands) {
+          if (getFinalLayerPartition(
+                  partitionKey, ArrayRef<unsigned>(&graphId, 1),
+                  spec.bounds.finalLayerPartitionCount) !=
+              spec.bounds.finalLayerPartitionIndex) {
+            ++result.finalLayerPartitionPrefixesPruned;
+            continue;
+          }
+          finalLayerOperandPartitionOwner[graphId] = 1;
+          partitioned.push_back(graphId);
+        }
+      }
+      for (unsigned factor = 1;
+           static_cast<uint64_t>(factor) * factor <=
+               spec.bounds.finalLayerPartitionCount;
+           ++factor)
+        if (static_cast<uint64_t>(factor) * factor ==
+            spec.bounds.finalLayerPartitionCount)
+          binaryPartitionFactor = factor;
+      if (binaryPartitionFactor > 1) {
+        const unsigned row =
+            spec.bounds.finalLayerPartitionIndex / binaryPartitionFactor;
+        const unsigned column =
+            spec.bounds.finalLayerPartitionIndex % binaryPartitionFactor;
+        const StringRef firstKey = "ags-final-layer-binary-first";
+        const StringRef secondKey = "ags-final-layer-binary-second";
+        for (const auto &[type, typedOperands] : availableOperandsByType) {
+          SmallVector<unsigned, 8> &first =
+              binaryFirstAvailableOperandsByType[type];
+          SmallVector<unsigned, 8> &second =
+              binarySecondAvailableOperandsByType[type];
+          for (unsigned graphId : typedOperands) {
+            if (getFinalLayerPartition(
+                    firstKey, ArrayRef<unsigned>(&graphId, 1),
+                    binaryPartitionFactor) == row) {
+              binaryFirstPartitionOwner[graphId] = 1;
+              first.push_back(graphId);
+            }
+            if (getFinalLayerPartition(
+                    secondKey, ArrayRef<unsigned>(&graphId, 1),
+                    binaryPartitionFactor) == column) {
+              binarySecondPartitionOwner[graphId] = 1;
+              second.push_back(graphId);
+            }
+          }
+        }
+      }
     }
     for (const TTIRCandidateOpSchema *schema : enumerableSchemas) {
       if (options.schemaReachabilityOnly &&
@@ -1886,7 +2599,7 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
               !schema->canProduceResult(resultType, attributes))
             continue;
           const std::string finalLayerPartitionPrefix = makeKey(
-              getCandidateSchemaKey(*schema), resultType, attributes,
+              schema->operationName, resultType, attributes,
               /*operands=*/{});
           const unsigned enumeratedOperandCount =
               schema->operandCount + schema->implicitStateDomains.size();
@@ -1938,6 +2651,27 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                 if (assignedCount == enumeratedOperandCount) {
                   if (reachableOperators.size() + 1 != size)
                     return true;
+                  // Fail-first operand selection may assign operand 1 before
+                  // operand 0. The incremental prefix filters below cannot
+                  // reject that path when the prefix is not assigned yet, so
+                  // validate the complete root tuple once here. This final
+                  // check makes the partition a true disjoint union for
+                  // wide schemas such as masked tt.store.
+                  if (useFinalLayerOperandPartition &&
+                      size > partitionOperatorSize) {
+                    const unsigned prefixLength =
+                        std::min<unsigned>(operands.size(),
+                                           operands.size() >= 3 ? 2 : 1);
+                    if (getFinalLayerPartition(
+                            finalLayerPartitionPrefix,
+                            ArrayRef<unsigned>(operands).take_front(
+                                prefixLength),
+                            spec.bounds.finalLayerPartitionCount) !=
+                        spec.bounds.finalLayerPartitionIndex) {
+                      ++result.finalLayerPartitionPrefixesPruned;
+                      return true;
+                    }
+                  }
                   ++result.attemptedCandidates;
                   if (schema->isWellTyped &&
                       !schema->isWellTyped(resultType,
@@ -2018,11 +2752,102 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                   graphAttributes =
                       builder.getDictionaryAttr(semanticAttributes);
                   bool accepted = false;
+                  if (pipelineActive) {
+                    // Producer-side captures: copies of operand reachable
+                    // sets (and operand denotations when this layer can
+                    // need them) so workers never read the growing result
+                    // vectors. The layer's candidates all have
+                    // operatorSize == size, so the serial deferral predicate
+                    // can be evaluated from the loop variable.
+                    const bool layerDeferSemanticValidation =
+                        (useOperandQuotient || useFinalLayerSemanticQuotient) &&
+                        !options.schemaReachabilityOnly &&
+                        size == partitionOperatorSize &&
+                        (partitionOperatorSize == spec.bounds.maxNodes ||
+                         options.recordFinalLayerOperandFrontier) &&
+                        (options.semanticValidationJobs > 1 ||
+                         options.recordFinalLayerOperandFrontier);
+                    const bool layerNeedsSemanticDenotation =
+                        !layerDeferSemanticValidation &&
+                        (((useOperandQuotient || useSemanticFrontierCatalog) &&
+                          size < spec.bounds.maxNodes) ||
+                         (useFinalLayerSemanticQuotient &&
+                          size == spec.bounds.maxNodes));
+                    SmallVector<SmallVector<unsigned, 8>, 4>
+                        operandReachableCopies;
+                    for (unsigned operandId : operands) {
+                      SmallVector<unsigned, 8> copy(
+                          result.graphs[operandId]
+                              .reachableOperatorIds.begin(),
+                          result.graphs[operandId]
+                              .reachableOperatorIds.end());
+                      operandReachableCopies.push_back(std::move(copy));
+                    }
+                    bool denotationAvailable = true;
+                    SmallVector<TensorDenotation, 4> operandDenotationCopies;
+                    if (layerNeedsSemanticDenotation) {
+                      for (unsigned operandId : operands) {
+                        if (operandId >= quotientDenotations.size() ||
+                            !quotientDenotations[operandId]) {
+                          if (!ensureQuotientDenotation ||
+                              !ensureQuotientDenotation(operandId)) {
+                            denotationAvailable = false;
+                            break;
+                          }
+                        }
+                        if (operandId >= quotientDenotations.size() ||
+                            !quotientDenotations[operandId]) {
+                          denotationAvailable = false;
+                          break;
+                        }
+                        operandDenotationCopies.push_back(
+                            denotationStorage.materialize(
+                                *quotientDenotations[operandId]));
+                      }
+                    }
+                    if (!generationPipeline)
+                      generationPipeline =
+                          std::make_unique<CandidateGenerationPool>(
+                              std::max(1u, options.semanticValidationJobs));
+                    pendingProposals.push(generationPipeline->submit(
+                        [&, operationName = std::string(schema->operationName),
+                         keyOperationName = std::string(schema->operationName),
+                         effectKind = schema->effectKind, resultType,
+                         graphAttributes, operands, candidateSchema = schema,
+                         operandReachableCopies, operandDenotationCopies,
+                         denotationAvailable]() {
+                          CandidateProposal proposal = generateCandidate(
+                              operationName, effectKind, resultType,
+                              graphAttributes, operands, keyOperationName,
+                              operandReachableCopies, denotationAvailable,
+                              operandDenotationCopies, candidateSchema);
+                          return proposal;
+                        }));
+                    if (pendingProposals.size() >= kS3PipelineWindow)
+                      drainOneProposal();
+                    // The schema-realized bookkeeping is replayed by the
+                    // drain (acceptCandidate's accepted flag), so the caller
+                    // must not insert early: the serial path inserts only
+                    // for processed candidates, and this walk has no other
+                    // realizedSchemas readers outside schema-only mode.
+                    // `accepted` stays false in this branch (it is only set
+                    // by the serial addGraph path below), so the serial
+                    // realizedSchemas insertion cannot fire for deferred
+                    // candidates.
+                    return true;
+                  }
+                  const std::chrono::steady_clock::time_point
+                      candidateBuildStart = std::chrono::steady_clock::now();
                   bool continued = addGraph(schema->operationName,
                                              schema->effectKind, resultType,
                                              graphAttributes, operands,
                                              schema->operationName, &accepted,
                                              schema);
+                  candidateBuildNs += static_cast<uint64_t>(
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() -
+                          candidateBuildStart)
+                          .count());
                   if (accepted)
                     realizedSchemas.insert(schema);
                   return continued;
@@ -2032,6 +2857,50 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                 // search used by schema preflight, now over typed DAGs rather
                 // than Types. Operand identity and materialization order stay
                 // unchanged because assignments are stored by semantic index.
+                auto partitionPrefixAllows = [&](unsigned operandIndex,
+                                                 unsigned graphId) {
+                  if (!useIncrementalFinalLayerOperandPartition)
+                    return true;
+                  const unsigned partitionIndex =
+                      spec.bounds.finalLayerPartitionIndex;
+                  auto reject = [&]() {
+                    ++result.finalLayerPartitionPrefixesPruned;
+                    return false;
+                  };
+                  if (enumeratedOperandCount < 3) {
+                    if (enumeratedOperandCount == 2 &&
+                        binaryPartitionFactor > 1) {
+                      const std::vector<uint8_t> &owners =
+                          operandIndex == 0 ? binaryFirstPartitionOwner
+                                            : binarySecondPartitionOwner;
+                      return (graphId < owners.size() && owners[graphId]) ||
+                             reject();
+                    }
+                    if (operandIndex != 0)
+                      return true;
+                    return (graphId < finalLayerOperandPartitionOwner.size() &&
+                            finalLayerOperandPartitionOwner[graphId] != 0) ||
+                           reject();
+                  }
+                  if (operandIndex == 0) {
+                    FinalLayerPartitionRange range =
+                        getWideFinalLayerPartitionRange(
+                            finalLayerPartitionPrefix, graphId,
+                            spec.bounds.finalLayerPartitionCount);
+                    return (partitionIndex >= range.begin &&
+                            partitionIndex < range.begin + range.size) ||
+                           reject();
+                  }
+                  if (operandIndex != 1 ||
+                      operands[0] == std::numeric_limits<unsigned>::max())
+                    return true;
+                  SmallVector<unsigned, 2> prefix = {operands[0], graphId};
+                  return getFinalLayerPartition(
+                             finalLayerPartitionPrefix, prefix,
+                             spec.bounds.finalLayerPartitionCount) ==
+                             partitionIndex ||
+                         reject();
+                };
                 unsigned selectedOperand = enumeratedOperandCount;
                 SmallVector<unsigned, 64> selectedGraphs;
                 for (unsigned operandIndex = 0;
@@ -2064,8 +2933,30 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                     operandTypes[operandIndex] = Type{};
                     if (!typeLegal)
                       continue;
-                    const auto &typedOperands =
-                        availableOperandsByType.find(operandType)->second;
+                    auto typedOperandsIterator =
+                        availableOperandsByType.find(operandType);
+                    if (typedOperandsIterator == availableOperandsByType.end())
+                      continue;
+                    const SmallVector<unsigned, 8> *typedOperands =
+                        &typedOperandsIterator->second;
+                    if (useIncrementalFinalLayerOperandPartition &&
+                        enumeratedOperandCount < 3 &&
+                        (operandIndex == 0 ||
+                         (enumeratedOperandCount == 2 &&
+                          binaryPartitionFactor > 1 && operandIndex == 1))) {
+                      const auto &partitionedOperandsByType =
+                          enumeratedOperandCount == 2 &&
+                                  binaryPartitionFactor > 1
+                              ? (operandIndex == 0
+                                     ? binaryFirstAvailableOperandsByType
+                                     : binarySecondAvailableOperandsByType)
+                              : partitionedAvailableOperandsByType;
+                      auto partitionedIterator =
+                          partitionedOperandsByType.find(operandType);
+                      if (partitionedIterator == partitionedOperandsByType.end())
+                        continue;
+                      typedOperands = &partitionedIterator->second;
+                    }
                     SmallVector<unsigned, 64> domainGraphs;
                     if (reachableOperators.size() + 1 == size) {
                       // The root itself consumes the last available operator
@@ -2078,12 +2969,14 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                       auto terminal =
                           availableTerminalOperandsByType.find(operandType);
                       if (terminal != availableTerminalOperandsByType.end())
-                        domainGraphs.append(terminal->second.begin(),
-                                            terminal->second.end());
+                        for (unsigned graphId : terminal->second)
+                          if (partitionPrefixAllows(operandIndex, graphId))
+                            domainGraphs.push_back(graphId);
                       for (unsigned reachable : reachableOperators)
                         if (reachable < availableCount &&
                             isAvailableOperand[reachable] &&
-                            result.graphs[reachable].resultType == operandType)
+                            result.graphs[reachable].resultType == operandType &&
+                            partitionPrefixAllows(operandIndex, reachable))
                           domainGraphs.push_back(reachable);
                       llvm::sort(domainGraphs);
                       domainGraphs.erase(
@@ -2091,16 +2984,18 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                           domainGraphs.end());
                       ++result.saturatedReachabilityDomains;
                       result.saturatedReachabilityCandidatesSkipped +=
-                          typedOperands.size() - domainGraphs.size();
+                          typedOperands->size() - domainGraphs.size();
                     } else {
-                      domainGraphs.append(typedOperands.begin(),
-                                          typedOperands.end());
+                      for (unsigned graphId : *typedOperands)
+                        if (partitionPrefixAllows(operandIndex, graphId))
+                          domainGraphs.push_back(graphId);
                     }
                     for (unsigned graphId : domainGraphs) {
                       if (shouldStop())
                         return false;
-                      const OfflineTypedGraph &operand = result.graphs[graphId];
                       if (stateOperand) {
+                        const OfflineTypedGraph &operand =
+                            result.graphs[graphId];
                         TTIRCandidateStateDomain domain =
                             schema->implicitStateDomains[operandIndex -
                                                          schema->operandCount];
@@ -2114,9 +3009,48 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                             });
                         if (required !=
                                 schema->operandEffectRequirements.end() &&
-                            operand.effectKind != required->effectKind)
+                            static_cast<TTIRCandidateEffectKind>(
+                                effectKindColumn[graphId]) !=
+                                required->effectKind)
                           continue;
                       }
+                      // MayExtend: reject an operand before it enters the
+                      // Cartesian-product recursion when its reachable DAG
+                      // already makes the requested layer impossible.  The
+                      // same union is checked again after assignment below;
+                      // doing the conservative check here avoids retaining a
+                      // large temporary legalGraphs domain for candidates
+                      // that can never complete this schema at this layer.
+                      // Exact set bounds resolve most candidates without any
+                      // scan: |X ∪ R| >= max(|X|, |R|) and
+                      // |X ∪ R| <= |X| + |R|, so a max-bound violation is a
+                      // certain rejection and a sum-bound pass is a certain
+                      // acceptance; only boundary cases fall through to the
+                      // exact incremental scan below.
+                      ArrayRef<unsigned> operandReachable =
+                          graphReachable(graphId);
+                      const unsigned currentCount = reachableOperators.size();
+                      const unsigned operandReachableCount =
+                          operandReachable.size();
+                      if (std::max(currentCount, operandReachableCount) + 1 >
+                          size)
+                        continue;
+                      if (currentCount + operandReachableCount + 1 <= size) {
+                        legalGraphs.push_back(graphId);
+                        continue;
+                      }
+                      unsigned extendedReachableCount = currentCount;
+                      bool exceedsLayerBudget = false;
+                      for (unsigned reachable : operandReachable) {
+                        if (llvm::is_contained(reachableOperators, reachable))
+                          continue;
+                        if (++extendedReachableCount + 1 > size) {
+                          exceedsLayerBudget = true;
+                          break;
+                        }
+                      }
+                      if (exceedsLayerBudget)
+                        continue;
                       legalGraphs.push_back(graphId);
                     }
                   }
@@ -2137,51 +3071,6 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                   const OfflineTypedGraph &operand = result.graphs[graphId];
                   operands[selectedOperand] = graphId;
                   operandTypes[selectedOperand] = operand.resultType;
-                  const unsigned partitionPrefixLength =
-                      std::min<unsigned>(enumeratedOperandCount,
-                                         enumeratedOperandCount >= 3 ? 2 : 1);
-                  bool rejectPartitionPrefix = false;
-                  if (!options.schemaReachabilityOnly &&
-                      size == spec.bounds.maxNodes &&
-                      spec.bounds.finalLayerPartitionCount > 1 &&
-                      selectedOperand < partitionPrefixLength &&
-                      partitionPrefixLength > 0 &&
-                      operands[0] != std::numeric_limits<unsigned>::max()) {
-                    if (partitionPrefixLength == 1) {
-                      rejectPartitionPrefix =
-                          getFinalLayerPartition(
-                              finalLayerPartitionPrefix,
-                              ArrayRef<unsigned>(operands).take_front(1),
-                              spec.bounds.finalLayerPartitionCount) !=
-                          spec.bounds.finalLayerPartitionIndex;
-                    } else {
-                      FinalLayerPartitionRange range =
-                          getWideFinalLayerPartitionRange(
-                              finalLayerPartitionPrefix, operands[0],
-                              spec.bounds.finalLayerPartitionCount);
-                      const unsigned partitionIndex =
-                          spec.bounds.finalLayerPartitionIndex;
-                      rejectPartitionPrefix =
-                          partitionIndex < range.begin ||
-                          partitionIndex >= range.begin + range.size;
-                      if (!rejectPartitionPrefix &&
-                          operands[1] !=
-                              std::numeric_limits<unsigned>::max())
-                        rejectPartitionPrefix =
-                            getFinalLayerPartition(
-                                finalLayerPartitionPrefix,
-                                ArrayRef<unsigned>(operands).take_front(2),
-                                spec.bounds.finalLayerPartitionCount) !=
-                            partitionIndex;
-                    }
-                  }
-                  if (rejectPartitionPrefix) {
-                    ++result.finalLayerPartitionPrefixesPruned;
-                    operandTypes[selectedOperand] = Type{};
-                    operands[selectedOperand] =
-                        std::numeric_limits<unsigned>::max();
-                    continue;
-                  }
                   if (!hasCanonicalInputPrefix()) {
                     ++result.inputRenamingQuotientPruned;
                     operandTypes[selectedOperand] = Type{};
@@ -2191,7 +3080,7 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
                   }
                   SmallVector<unsigned, 8> nextReachable =
                       reachableOperators;
-                  for (unsigned reachable : operand.reachableOperatorIds)
+                  for (unsigned reachable : graphReachable(graphId))
                     if (!llvm::is_contained(nextReachable, reachable))
                       nextReachable.push_back(reachable);
                   if (exceedsEffectfulNodeBound(nextReachable,
@@ -2223,9 +3112,31 @@ OfflineEnumerationResult OfflineTypedGraphEnumerator::enumerate(
       }
     }
   }
+  // S3: drain this layer's pipeline before the next layer snapshots
+  // result.graphs. Accepts replay in submission order, so ids, emission
+  // order, and every artifact hash match the serial schedule; the next
+  // layer's operand snapshot then sees the identical graph vector.
+  while (!pendingProposals.empty())
+    drainOneProposal();
+  if (result.hitGraphLimit || shouldStop())
+    goto finalize_enumeration;
   }
 
 finalize_enumeration:
+  while (!pendingProposals.empty())
+    drainOneProposal();
+  if (!pendingFinalSemanticValidation.empty() && ensureQuotientDenotation) {
+    // Lazy prefix replay is intentionally serial here: denotation storage is
+    // populated once for the selected final-layer operands, after which the
+    // existing deferred final-layer validation can remain parallel and
+    // read-only.  Only operands that actually reached this shard are needed.
+    for (unsigned graphId : pendingFinalSemanticValidation) {
+      if (graphId >= result.graphs.size())
+        continue;
+      for (unsigned operandId : result.graphs[graphId].operands)
+        ensureQuotientDenotation(operandId);
+    }
+  }
   if (!pendingFinalSemanticValidation.empty()) {
     result.semanticValidationGraphCount =
         pendingFinalSemanticValidation.size();
@@ -2245,20 +3156,21 @@ finalize_enumeration:
           validationBatchSize, pendingFinalSemanticValidation.size() - base);
       const bool processFinalLayerSemanticQuotient =
           useFinalLayerSemanticQuotient;
-      // In the deferred parallel path every candidate is normalized before
-      // merge.  A raw denotation would duplicate that retained semantic
-      // state without adding a proof: normalized structural equality is
-      // already exact, and the oracle handles the remaining cases.  Keep the
-      // raw abstract-signature path for serial/small callers where it is a
-      // useful cheap prefilter and diagnostic metric.
+      // Keep raw denotations for the final-layer quotient even when semantic
+      // validation is parallel.  The raw abstract signature is a cheap exact
+      // prefilter for repeated final meanings.  Normalize only candidates
+      // that survive that prefilter; broad C06/C11 families otherwise spend
+      // most of their time normalizing candidates that are immediately
+      // discarded.  Retained representatives keep one raw denotation in the
+      // compact storage so the optimization remains deterministic and
+      // proof-safe.
       const bool retainRawFinalSignature =
-          processFinalLayerSemanticQuotient &&
-          options.semanticValidationJobs <= 1;
+          processFinalLayerSemanticQuotient;
       std::vector<std::unique_ptr<TensorDenotation>> rawBatch;
       std::vector<std::unique_ptr<TensorDenotation>> normalizedBatch;
       if (retainRawFinalSignature)
         rawBatch.resize(batchSize);
-      if (processFinalLayerSemanticQuotient || recordOperandFrontier)
+      if (recordOperandFrontier && !processFinalLayerSemanticQuotient)
         normalizedBatch.resize(batchSize);
       parallelForWork(batchSize, options.semanticValidationJobs,
                       [&](unsigned batchIndex) {
@@ -2295,7 +3207,7 @@ finalize_enumeration:
         if (retainRawFinalSignature)
           rawBatch[batchIndex] =
               std::make_unique<TensorDenotation>(*denotation);
-        if (processFinalLayerSemanticQuotient || recordOperandFrontier)
+        if (!processFinalLayerSemanticQuotient && recordOperandFrontier)
           normalizedBatch[batchIndex] = std::make_unique<TensorDenotation>(
               options.normalizer->normalize(*denotation).denotation);
       });
@@ -2312,8 +3224,7 @@ finalize_enumeration:
         // parallel, then merge in graph-id order so representative selection
         // and all persisted hashes remain deterministic.
         if (processFinalLayerSemanticQuotient) {
-          if (!normalizedBatch[batchIndex] ||
-              (retainRawFinalSignature && !rawBatch[batchIndex])) {
+          if (!rawBatch[batchIndex]) {
             valid[base + batchIndex] = 0;
             continue;
           }
@@ -2346,8 +3257,13 @@ finalize_enumeration:
             }
           }
           if (!pruned) {
-            TensorDenotation &normalizedDenotation =
-                *normalizedBatch[batchIndex];
+            // Normalization is the expensive part of final-layer semantic
+            // validation.  Defer it until the raw exact prefilter has failed
+            // so repeated spellings never enter the normalizer or SMT oracle.
+            TensorDenotation normalizedDenotation =
+                options.normalizer
+                    ->normalize(*rawBatch[batchIndex])
+                    .denotation;
             const uint64_t semanticKey =
                 getQuotientBucket(graph.resultType, normalizedDenotation);
             SmallVector<unsigned, 2> &representatives =
@@ -2447,14 +3363,15 @@ finalize_enumeration:
     }
 
     std::vector<OfflineTypedGraph> retainedGraphs;
-    std::vector<std::unique_ptr<StoredTensorDenotation>>
-        retainedDenotations;
+    std::vector<std::shared_ptr<StoredTensorDenotation>> retainedDenotations;
     std::vector<bool> retainedFrontier;
+    std::vector<uint8_t> retainedPartitionOwners;
     std::vector<std::unique_ptr<CandidateSchemaList>> retainedSchemas;
     retainedGraphs.reserve(result.graphs.size() - rejectedPending -
                            prunedPending);
     retainedDenotations.reserve(retainedGraphs.capacity());
     retainedFrontier.reserve(retainedGraphs.capacity());
+    retainedPartitionOwners.reserve(retainedGraphs.capacity());
     retainedSchemas.reserve(retainedGraphs.capacity());
     for (unsigned oldId = 0; oldId < result.graphs.size(); ++oldId) {
       if (!keep[oldId])
@@ -2468,11 +3385,13 @@ finalize_enumeration:
       retainedGraphs.push_back(std::move(graph));
       retainedDenotations.push_back(std::move(quotientDenotations[oldId]));
       retainedFrontier.push_back(operandFrontier[oldId]);
+      retainedPartitionOwners.push_back(partitionExpansionOwner[oldId]);
       retainedSchemas.push_back(std::move(schemasByGraph[oldId]));
     }
     result.graphs = std::move(retainedGraphs);
     quotientDenotations = std::move(retainedDenotations);
     operandFrontier = std::move(retainedFrontier);
+    partitionExpansionOwner = std::move(retainedPartitionOwners);
     schemasByGraph = std::move(retainedSchemas);
 
     std::fill(result.graphCountBySize.begin(), result.graphCountBySize.end(),
@@ -2499,6 +3418,18 @@ finalize_enumeration:
     }
   }
 
+  llvm::errs() << "[ags-enum] done graphs=" << result.graphs.size()
+               << " attempted=" << result.attemptedCandidates
+               << " operand_quotient_pruned=" << result.operandQuotientPruned
+               << " wall_s="
+               << std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - enumerationStartTime)
+                      .count()
+               << " add_graph_s="
+               << static_cast<double>(candidateBuildNs) / 1e9
+               << " prefix_setup_s="
+               << static_cast<double>(prefixSetupNs) / 1e9
+               << "\n";
   for (const std::string &operation : spec.operations) {
     uint64_t count = emittedByOperation.lookup(operation);
     result.graphCountByOperation.emplace_back(operation, count);
@@ -2529,8 +3460,12 @@ finalize_enumeration:
   if (prefixCache)
     result.realizedPrefixCandidateSchemas =
         prefixCache->realizedCandidateSchemas;
+  const bool retainsCompletePartitionBoundary =
+      partitionOperatorSize < spec.bounds.maxNodes;
   for (const OfflineTypedGraph &graph : result.graphs) {
-    if (graph.operatorSize >= spec.bounds.maxNodes)
+    if (graph.operatorSize > partitionOperatorSize ||
+        (graph.operatorSize == partitionOperatorSize &&
+         !retainsCompletePartitionBoundary))
       continue;
     if (schemasByGraph[graph.id])
       for (const TTIRCandidateOpSchema *schema :
@@ -2539,10 +3474,14 @@ finalize_enumeration:
             getCandidateSchemaKey(*schema));
   }
   sortAndUnique(result.realizedPrefixCandidateSchemas);
+  const std::chrono::steady_clock::time_point completePrefixHashStart =
+      std::chrono::steady_clock::now();
   std::vector<StringRef> completePrefixKeys;
   completePrefixKeys.reserve(result.graphs.size());
   for (const OfflineTypedGraph &graph : result.graphs)
-    if (graph.operatorSize < spec.bounds.maxNodes)
+    if (graph.operatorSize < partitionOperatorSize ||
+        (retainsCompletePartitionBoundary &&
+         graph.operatorSize == partitionOperatorSize))
       completePrefixKeys.push_back(graph.canonicalKey);
   llvm::sort(completePrefixKeys);
   std::string completePrefix;
@@ -2553,6 +3492,17 @@ finalize_enumeration:
   prefixStream.flush();
   result.completePrefixGraphCount = completePrefixKeys.size();
   result.completePrefixHash = stableHash(completePrefix);
+  llvm::errs() << "[ags-enum] complete_prefix_hash graphs="
+               << result.completePrefixGraphCount << " wall_s="
+               << std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - enumerationStartTime)
+                      .count()
+               << " hash_tail_s="
+               << std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() -
+                      completePrefixHashStart)
+                      .count()
+               << "\n";
   result.operandFrontier.reserve(operandFrontier.size());
   for (bool retained : operandFrontier)
     result.operandFrontier.push_back(retained ? 1 : 0);
@@ -2648,6 +3598,8 @@ OfflineEnumerationResult::toJSON(StringRef universeHash) const {
   report["final_layer_semantic_quotient"] = finalLayerSemanticQuotient;
   report["semantic_frontier_catalog_only"] = semanticFrontierCatalogOnly;
   report["semantic_catalog_compressed"] = semanticCatalogCompressed;
+  report["intermediate_partition_coverage_complete"] =
+      intermediatePartitionCoverageComplete;
   report["semantic_coverage_complete"] = isSemanticCoverageComplete();
   report["operand_quotient_pruned"] =
       static_cast<int64_t>(operandQuotientPruned);
@@ -2671,6 +3623,8 @@ OfflineEnumerationResult::toJSON(StringRef universeHash) const {
       static_cast<int64_t>(finalLayerPartitionCount);
   report["final_layer_partition_index"] =
       static_cast<int64_t>(finalLayerPartitionIndex);
+  report["partition_operator_size"] =
+      static_cast<int64_t>(partitionOperatorSize);
   report["final_layer_partition_scheme"] = finalLayerPartitionScheme;
   report["final_layer_partition_family_hash"] =
       finalLayerPartitionFamilyHash;
@@ -2778,6 +3732,8 @@ std::string OfflineEnumerationPrefixCache::getStableHash() const {
 
 static constexpr StringLiteral kPrefixCacheJSONLinesMagic =
     "AGS_ENUMERATION_PREFIX_JSONL_V2\n";
+static constexpr StringLiteral kPrefixCacheBinaryMagic =
+    "AGS_ENUMERATION_PREFIX_BIN_V1\n";
 
 static llvm::json::Object
 makePrefixCacheGraphRecord(const OfflineTypedGraph &graph,
@@ -2810,7 +3766,10 @@ makePrefixCacheGraphRecord(const OfflineTypedGraph &graph,
 static void writePrefixCacheJSONLines(
     llvm::raw_ostream &output, unsigned schemaVersion,
     StringRef partitionFamilyHash, StringRef semanticsHash,
-    unsigned maximumOperatorSize, bool quotientEquivalentOperands,
+    unsigned maximumOperatorSize, unsigned partitionOperatorSize,
+    unsigned partitionCount, unsigned partitionIndex,
+    bool quotientEquivalentOperands,
+    bool semanticFrontierCatalogOnly,
     ArrayRef<OfflineTypedGraph> graphs,
     ArrayRef<uint8_t> operandFrontier,
     ArrayRef<std::string> realizedCandidateSchemas, StringRef stableHash) {
@@ -2822,7 +3781,12 @@ static void writePrefixCacheJSONLines(
   header["semantics_hash"] = semanticsHash;
   header["maximum_operator_size"] =
       static_cast<int64_t>(maximumOperatorSize);
+  header["partition_operator_size"] =
+      static_cast<int64_t>(partitionOperatorSize);
+  header["partition_count"] = static_cast<int64_t>(partitionCount);
+  header["partition_index"] = static_cast<int64_t>(partitionIndex);
   header["quotient_equivalent_operands"] = quotientEquivalentOperands;
+  header["semantic_frontier_catalog_only"] = semanticFrontierCatalogOnly;
   header["graph_count"] = static_cast<int64_t>(graphs.size());
   header["schema_count"] =
       static_cast<int64_t>(realizedCandidateSchemas.size());
@@ -2845,8 +3809,9 @@ void OfflineEnumerationPrefixCache::writeJSON(
   const std::string hash = getStableHash();
   writePrefixCacheJSONLines(
       output, schemaVersion, partitionFamilyHash, semanticsHash,
-      maximumOperatorSize, quotientEquivalentOperands, graphs,
-      operandFrontier,
+      maximumOperatorSize, partitionOperatorSize, partitionCount,
+      partitionIndex, quotientEquivalentOperands,
+      semanticFrontierCatalogOnly, graphs, operandFrontier,
       realizedCandidateSchemas, hash);
 }
 
@@ -2854,7 +3819,9 @@ bool OfflineEnumerationPrefixCache::writeJSONFromEnumeration(
     llvm::raw_ostream &output,
     const OfflineEnumerationResult &enumeration, StringRef semanticsHash,
     unsigned maximumOperatorSize, std::string &error) {
-  if (!enumeration.isComplete()) {
+  if (!enumeration.isComplete() &&
+      !(enumeration.semanticFrontierCatalogOnly &&
+        enumeration.isSemanticCoverageComplete())) {
     error = "cannot cache an incomplete enumeration prefix";
     return false;
   }
@@ -2897,8 +3864,11 @@ bool OfflineEnumerationPrefixCache::writeJSONFromEnumeration(
       schemas);
   writePrefixCacheJSONLines(
       output, kSchemaVersion, enumeration.finalLayerPartitionFamilyHash,
-      semanticsHash, maximumOperatorSize,
-      enumeration.quotientEquivalentOperands, graphs, operandFrontier,
+      semanticsHash, maximumOperatorSize, enumeration.partitionOperatorSize,
+      enumeration.finalLayerPartitionCount,
+      enumeration.finalLayerPartitionIndex,
+      enumeration.quotientEquivalentOperands,
+      enumeration.semanticFrontierCatalogOnly, graphs, operandFrontier,
       schemas, hash);
   return true;
 }
@@ -2911,10 +3881,221 @@ std::string OfflineEnumerationPrefixCache::toJSON() const {
 }
 
 std::optional<OfflineEnumerationPrefixCache>
+OfflineEnumerationPrefixCache::fromBinary(StringRef serialized,
+                                          MLIRContext &context,
+                                          std::string &error,
+                                          size_t maxGraphs,
+                                          bool verifyStableHash) {
+  if (!serialized.consume_front(kPrefixCacheBinaryMagic)) {
+    error = "enumeration prefix binary cache has an invalid magic";
+    return std::nullopt;
+  }
+  const char *cursor = serialized.data();
+  const char *end = cursor + serialized.size();
+  auto readBytes = [&](size_t count) -> std::optional<StringRef> {
+    if (count > static_cast<size_t>(end - cursor))
+      return std::nullopt;
+    StringRef value(cursor, count);
+    cursor += count;
+    return value;
+  };
+  auto readU8 = [&]() -> std::optional<uint8_t> {
+    auto bytes = readBytes(1);
+    return bytes ? std::optional<uint8_t>(
+                       static_cast<uint8_t>((*bytes)[0]))
+                 : std::nullopt;
+  };
+  auto readU32 = [&]() -> std::optional<uint32_t> {
+    auto bytes = readBytes(4);
+    if (!bytes)
+      return std::nullopt;
+    uint32_t value = static_cast<unsigned char>((*bytes)[0]) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(
+                          (*bytes)[1]))
+                      << 8) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(
+                          (*bytes)[2]))
+                      << 16) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(
+                          (*bytes)[3]))
+                      << 24);
+    return value;
+  };
+  auto readU64 = [&]() -> std::optional<uint64_t> {
+    auto bytes = readBytes(8);
+    if (!bytes)
+      return std::nullopt;
+    uint64_t value = 0;
+    for (unsigned byte = 0; byte != 8; ++byte)
+      value |= static_cast<uint64_t>(static_cast<unsigned char>(
+                     (*bytes)[byte]))
+               << (byte * 8);
+    return value;
+  };
+  auto readString = [&]() -> std::optional<StringRef> {
+    auto length = readU32();
+    if (!length)
+      return std::nullopt;
+    return readBytes(*length);
+  };
+
+  auto version = readU32();
+  auto maximum = readU32();
+  auto quotient = readU8();
+  auto semanticFrontier = readU8();
+  auto graphCount = readU64();
+  auto schemaCount = readU32();
+  auto family = readString();
+  auto semantics = readString();
+  auto expectedHash = readString();
+  if (!version || *version != kSchemaVersion || !maximum || !quotient ||
+      *quotient > 1 || !semanticFrontier || *semanticFrontier > 1 ||
+      !graphCount || *graphCount > maxGraphs ||
+      !schemaCount || !family || !semantics || !expectedHash) {
+    error = "enumeration prefix binary header is invalid";
+    return std::nullopt;
+  }
+
+  OfflineEnumerationPrefixCache cache;
+  cache.schemaVersion = *version;
+  cache.maximumOperatorSize = *maximum;
+  // Version-1 binary caches predate explicit partition metadata. Their
+  // prefix was always cut at the cached maximum layer, with a single
+  // partition family selected by the consumer.
+  cache.partitionOperatorSize = cache.maximumOperatorSize;
+  cache.partitionCount = 1;
+  cache.partitionIndex = 0;
+  cache.quotientEquivalentOperands = *quotient != 0;
+  cache.semanticFrontierCatalogOnly = *semanticFrontier != 0;
+  cache.partitionFamilyHash = family->str();
+  cache.semanticsHash = semantics->str();
+  cache.realizedCandidateSchemas.reserve(*schemaCount);
+  for (uint32_t index = 0; index != *schemaCount; ++index) {
+    auto schema = readString();
+    if (!schema) {
+      error = "enumeration prefix binary schema records are truncated";
+      return std::nullopt;
+    }
+    cache.realizedCandidateSchemas.push_back(schema->str());
+  }
+
+  cache.graphs.reserve(static_cast<size_t>(*graphCount));
+  cache.operandFrontier.reserve(static_cast<size_t>(*graphCount));
+  llvm::StringMap<Type> typeCache;
+  llvm::StringMap<DictionaryAttr> attributeCache;
+  for (uint64_t index = 0; index != *graphCount; ++index) {
+    auto id = readU32();
+    auto operatorSize = readU32();
+    auto effect = readU8();
+    auto frontier = readU8();
+    auto operation = readString();
+    auto typeText = readString();
+    auto attributeText = readString();
+    auto canonical = readString();
+    auto operandCount = readU32();
+    if (!id || !operatorSize || !effect || *effect >
+        static_cast<uint8_t>(TTIRCandidateEffectKind::BufferWrite) ||
+        !frontier || *frontier > 1 || !operation || !typeText ||
+        !attributeText || !canonical || !operandCount ||
+        static_cast<size_t>(*id) != cache.graphs.size()) {
+      error = "enumeration prefix binary graph header is invalid";
+      return std::nullopt;
+    }
+    Type type;
+    if (auto found = typeCache.find(*typeText); found != typeCache.end())
+      type = found->second;
+    else {
+      type = mlir::parseType(*typeText, &context);
+      if (type)
+        typeCache.try_emplace(*typeText, type);
+    }
+    DictionaryAttr attributes;
+    if (auto found = attributeCache.find(*attributeText);
+        found != attributeCache.end())
+      attributes = found->second;
+    else {
+      Attribute parsed = mlir::parseAttribute(*attributeText, &context);
+      attributes = dyn_cast_or_null<DictionaryAttr>(parsed);
+      if (attributes)
+        attributeCache.try_emplace(*attributeText, attributes);
+    }
+    if (!type || !attributes) {
+      error = "enumeration prefix binary graph has an invalid type or "
+              "attribute";
+      return std::nullopt;
+    }
+    OfflineTypedGraph graph;
+    graph.id = *id;
+    graph.operatorSize = *operatorSize;
+    graph.effectKind = static_cast<TTIRCandidateEffectKind>(*effect);
+    graph.operationName = operation->str();
+    graph.resultType = type;
+    graph.attributes = attributes;
+    graph.canonicalKey = canonical->str();
+    graph.operands.reserve(*operandCount);
+    for (uint32_t operand = 0; operand != *operandCount; ++operand) {
+      auto value = readU32();
+      if (!value || *value >= graph.id) {
+        error = "enumeration prefix binary operand is not topological";
+        return std::nullopt;
+      }
+      graph.operands.push_back(*value);
+    }
+    auto reachableCount = readU32();
+    if (!reachableCount) {
+      error = "enumeration prefix binary reachable list is truncated";
+      return std::nullopt;
+    }
+    graph.reachableOperatorIds.reserve(*reachableCount);
+    for (uint32_t reachable = 0; reachable != *reachableCount; ++reachable) {
+      auto value = readU32();
+      if (!value || *value > graph.id) {
+        error = "enumeration prefix binary reachable ID is invalid";
+        return std::nullopt;
+      }
+      graph.reachableOperatorIds.push_back(*value);
+    }
+    if (graph.operatorSize > cache.maximumOperatorSize ||
+        graph.reachableOperatorIds.size() != graph.operatorSize) {
+      error = "enumeration prefix binary graph violates its operator-size "
+              "bound";
+      return std::nullopt;
+    }
+    cache.graphs.push_back(std::move(graph));
+    cache.operandFrontier.push_back(*frontier);
+  }
+  if (cursor != end) {
+    error = "enumeration prefix binary cache has trailing bytes";
+    return std::nullopt;
+  }
+  if (!std::is_sorted(cache.realizedCandidateSchemas.begin(),
+                      cache.realizedCandidateSchemas.end()) ||
+      std::adjacent_find(cache.realizedCandidateSchemas.begin(),
+                         cache.realizedCandidateSchemas.end()) !=
+          cache.realizedCandidateSchemas.end()) {
+    error = "enumeration prefix schema list must be sorted and unique";
+    return std::nullopt;
+  }
+  if (verifyStableHash) {
+    const std::string actualHash = cache.getStableHash();
+    if (actualHash != *expectedHash) {
+      error = "enumeration prefix stable hash mismatch";
+      return std::nullopt;
+    }
+    cache.validatedStableHash = actualHash;
+  } else {
+    cache.validatedStableHash = expectedHash->str();
+  }
+  return cache;
+}
+
+std::optional<OfflineEnumerationPrefixCache>
 OfflineEnumerationPrefixCache::fromEnumeration(
     const OfflineEnumerationResult &enumeration, StringRef semanticsHash,
     unsigned maximumOperatorSize, std::string &error) {
-  if (!enumeration.isComplete()) {
+  if (!enumeration.isComplete() &&
+      !(enumeration.semanticFrontierCatalogOnly &&
+        enumeration.isSemanticCoverageComplete())) {
     error = "cannot cache an incomplete enumeration prefix";
     return std::nullopt;
   }
@@ -2922,8 +4103,12 @@ OfflineEnumerationPrefixCache::fromEnumeration(
   cache.partitionFamilyHash = enumeration.finalLayerPartitionFamilyHash;
   cache.semanticsHash = semanticsHash.str();
   cache.maximumOperatorSize = maximumOperatorSize;
-  cache.quotientEquivalentOperands =
-      enumeration.quotientEquivalentOperands;
+  cache.partitionOperatorSize = enumeration.partitionOperatorSize;
+  cache.partitionCount = enumeration.finalLayerPartitionCount;
+  cache.partitionIndex = enumeration.finalLayerPartitionIndex;
+  cache.partitionMetadataPresent = true;
+  cache.quotientEquivalentOperands = enumeration.quotientEquivalentOperands;
+  cache.semanticFrontierCatalogOnly = enumeration.semanticFrontierCatalogOnly;
   for (const OfflineTypedGraph &graph : enumeration.graphs) {
     if (graph.operatorSize > maximumOperatorSize)
       continue;
@@ -2961,7 +4146,8 @@ OfflineEnumerationPrefixCache::fromEnumeration(
 static bool appendPrefixCacheGraphRecord(
     const llvm::json::Object &object,
     OfflineEnumerationPrefixCache &cache, MLIRContext &context,
-    std::string &error) {
+    std::string &error, llvm::StringMap<Type> &typeCache,
+    llvm::StringMap<DictionaryAttr> &attributeCache) {
   if (std::optional<StringRef> record = object.getString("record");
       record && *record != "graph") {
     error = "enumeration prefix graph has the wrong record kind";
@@ -2991,9 +4177,24 @@ static bool appendPrefixCacheGraphRecord(
     error = "enumeration prefix graph IDs must be contiguous";
     return false;
   }
-  Type type = mlir::parseType(*typeText, &context);
-  Attribute attribute = mlir::parseAttribute(*attributeText, &context);
-  DictionaryAttr dictionary = dyn_cast_or_null<DictionaryAttr>(attribute);
+  Type type;
+  if (auto found = typeCache.find(*typeText); found != typeCache.end())
+    type = found->second;
+  else {
+    type = mlir::parseType(*typeText, &context);
+    if (type)
+      typeCache.try_emplace(*typeText, type);
+  }
+  DictionaryAttr dictionary;
+  if (auto found = attributeCache.find(*attributeText);
+      found != attributeCache.end())
+    dictionary = found->second;
+  else {
+    Attribute attribute = mlir::parseAttribute(*attributeText, &context);
+    dictionary = dyn_cast_or_null<DictionaryAttr>(attribute);
+    if (dictionary)
+      attributeCache.try_emplace(*attributeText, dictionary);
+  }
   if (!type || !dictionary) {
     error = "enumeration prefix graph has an invalid type or attribute";
     return false;
@@ -3039,7 +4240,8 @@ std::optional<OfflineEnumerationPrefixCache>
 OfflineEnumerationPrefixCache::fromJSON(StringRef serialized,
                                         MLIRContext &context,
                                         std::string &error,
-                                        size_t maxGraphs) {
+                                        size_t maxGraphs,
+                                        bool verifyStableHash) {
   if (serialized.consume_front(kPrefixCacheJSONLinesMagic)) {
     auto takeLine = [&]() -> std::optional<StringRef> {
       if (serialized.empty())
@@ -3076,8 +4278,17 @@ OfflineEnumerationPrefixCache::fromJSON(StringRef serialized,
         header ? header->getString("semantics_hash") : std::nullopt;
     std::optional<int64_t> maximum =
         header ? header->getInteger("maximum_operator_size") : std::nullopt;
+    std::optional<int64_t> partitionOperatorSize =
+        header ? header->getInteger("partition_operator_size") : std::nullopt;
+    std::optional<int64_t> partitionCount =
+        header ? header->getInteger("partition_count") : std::nullopt;
+    std::optional<int64_t> partitionIndex =
+        header ? header->getInteger("partition_index") : std::nullopt;
     std::optional<bool> quotient =
         header ? header->getBoolean("quotient_equivalent_operands")
+               : std::nullopt;
+    std::optional<bool> semanticFrontier =
+        header ? header->getBoolean("semantic_frontier_catalog_only")
                : std::nullopt;
     std::optional<int64_t> graphCount =
         header ? header->getInteger("graph_count") : std::nullopt;
@@ -3098,7 +4309,25 @@ OfflineEnumerationPrefixCache::fromJSON(StringRef serialized,
     cache.partitionFamilyHash = family->str();
     cache.semanticsHash = semantics->str();
     cache.maximumOperatorSize = static_cast<unsigned>(*maximum);
+    cache.partitionOperatorSize = partitionOperatorSize &&
+                                          *partitionOperatorSize >= 0
+                                      ? static_cast<unsigned>(*partitionOperatorSize)
+                                      : cache.maximumOperatorSize;
+    cache.partitionCount = partitionCount && *partitionCount > 0
+                               ? static_cast<unsigned>(*partitionCount)
+                               : 1;
+    cache.partitionIndex = partitionIndex && *partitionIndex >= 0
+                               ? static_cast<unsigned>(*partitionIndex)
+                               : 0;
+    cache.partitionMetadataPresent = partitionOperatorSize.has_value() &&
+                                     partitionCount.has_value() &&
+                                     partitionIndex.has_value();
+    if (cache.partitionIndex >= cache.partitionCount) {
+      error = "enumeration prefix partition index is out of range";
+      return std::nullopt;
+    }
     cache.quotientEquivalentOperands = *quotient;
+    cache.semanticFrontierCatalogOnly = semanticFrontier.value_or(false);
     cache.realizedCandidateSchemas.reserve(
         static_cast<size_t>(*schemaCount));
     for (int64_t index = 0; index < *schemaCount; ++index) {
@@ -3134,6 +4363,8 @@ OfflineEnumerationPrefixCache::fromJSON(StringRef serialized,
     }
 
     cache.graphs.reserve(static_cast<size_t>(*graphCount));
+    llvm::StringMap<Type> typeCache;
+    llvm::StringMap<DictionaryAttr> attributeCache;
     for (int64_t index = 0; index < *graphCount; ++index) {
       std::optional<StringRef> line = takeLine();
       if (!line) {
@@ -3147,20 +4378,25 @@ OfflineEnumerationPrefixCache::fromJSON(StringRef serialized,
         return std::nullopt;
       }
       const llvm::json::Object *object = parsed->getAsObject();
-      if (!object ||
-          !appendPrefixCacheGraphRecord(*object, cache, context, error))
+      if (!object || !appendPrefixCacheGraphRecord(
+                         *object, cache, context, error, typeCache,
+                         attributeCache))
         return std::nullopt;
     }
     if (!serialized.trim().empty()) {
       error = "enumeration prefix JSON Lines cache has trailing records";
       return std::nullopt;
     }
-    const std::string actualHash = cache.getStableHash();
-    if (actualHash != *expectedHash) {
-      error = "enumeration prefix stable hash mismatch";
-      return std::nullopt;
+    if (verifyStableHash) {
+      const std::string actualHash = cache.getStableHash();
+      if (actualHash != *expectedHash) {
+        error = "enumeration prefix stable hash mismatch";
+        return std::nullopt;
+      }
+      cache.validatedStableHash = actualHash;
+    } else {
+      cache.validatedStableHash = expectedHash->str();
     }
-    cache.validatedStableHash = actualHash;
     return cache;
   }
 
@@ -3191,8 +4427,16 @@ OfflineEnumerationPrefixCache::fromJSON(StringRef serialized,
   std::optional<StringRef> semantics = root->getString("semantics_hash");
   std::optional<int64_t> maximum =
       root->getInteger("maximum_operator_size");
+  std::optional<int64_t> partitionOperatorSize =
+      root->getInteger("partition_operator_size");
+  std::optional<int64_t> partitionCount =
+      root->getInteger("partition_count");
+  std::optional<int64_t> partitionIndex =
+      root->getInteger("partition_index");
   std::optional<bool> quotient =
       root->getBoolean("quotient_equivalent_operands");
+  std::optional<bool> semanticFrontier =
+      root->getBoolean("semantic_frontier_catalog_only");
   std::optional<int64_t> graphCount = root->getInteger("graph_count");
   std::optional<StringRef> expectedHash = root->getString("stable_hash");
   const llvm::json::Array *schemaArray =
@@ -3210,7 +4454,25 @@ OfflineEnumerationPrefixCache::fromJSON(StringRef serialized,
   cache.partitionFamilyHash = family->str();
   cache.semanticsHash = semantics->str();
   cache.maximumOperatorSize = static_cast<unsigned>(*maximum);
+  cache.partitionOperatorSize = partitionOperatorSize &&
+                                        *partitionOperatorSize >= 0
+                                    ? static_cast<unsigned>(*partitionOperatorSize)
+                                    : cache.maximumOperatorSize;
+  cache.partitionCount = partitionCount && *partitionCount > 0
+                             ? static_cast<unsigned>(*partitionCount)
+                             : 1;
+  cache.partitionIndex = partitionIndex && *partitionIndex >= 0
+                             ? static_cast<unsigned>(*partitionIndex)
+                             : 0;
+  cache.partitionMetadataPresent = partitionOperatorSize.has_value() &&
+                                   partitionCount.has_value() &&
+                                   partitionIndex.has_value();
+  if (cache.partitionIndex >= cache.partitionCount) {
+    error = "enumeration prefix partition index is out of range";
+    return std::nullopt;
+  }
   cache.quotientEquivalentOperands = *quotient;
+  cache.semanticFrontierCatalogOnly = semanticFrontier.value_or(false);
   for (const llvm::json::Value &value : *schemaArray) {
     std::optional<StringRef> schema = value.getAsString();
     if (!schema) {

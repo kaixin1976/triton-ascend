@@ -72,7 +72,9 @@ public:
                             unsigned maxQueriesPerWorkerContext = 4096,
                             unsigned retryTimeoutMilliseconds = 0,
                             unsigned bitBlastTimeoutMilliseconds = 0,
-                            unsigned maxBitBlastWorkers = 8);
+                            unsigned maxBitBlastWorkers = 8,
+                            unsigned rlimit = 0,
+                            bool abstractNonlinearProducts = false);
   ~Z3SemanticSolver() override;
 
   StringRef getProofBackendName() const override;

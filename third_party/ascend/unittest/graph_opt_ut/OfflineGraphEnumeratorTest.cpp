@@ -413,6 +413,98 @@ TEST(OfflineGraphEnumeratorTest,
 }
 
 TEST(OfflineGraphEnumeratorTest,
+     IntermediateLayerPartitionsExactlyCoverDeeperUniverse) {
+  MLIRContext context;
+  GraphOptimizationOptions graphOptions;
+  SmallVector<TTIRCandidateOpSchema, 4> schemas =
+      createBuiltinTTIRCandidateOpSchemas(graphOptions);
+  Type i32 = IntegerType::get(&context, 32);
+  OfflineTypedGraphEnumerator enumerator;
+
+  GraphUniverseSpec fullSpec = makeScalarUniverse(/*maxNodes=*/3);
+  fullSpec.operations = {"ags.input", "arith.addi", "arith.constant",
+                         "arith.subi"};
+  OfflineEnumerationResult full =
+      enumerator.enumerate(fullSpec, schemas, {i32});
+  ASSERT_TRUE(full.isComplete());
+
+  std::set<std::string> fullGraphs;
+  for (const OfflineTypedGraph &graph : full.graphs)
+    fullGraphs.insert(graph.canonicalKey);
+
+  std::set<std::string> partitionUnion;
+  std::set<std::string> fullBoundary;
+  for (const OfflineTypedGraph &graph : full.graphs)
+    if (graph.operatorSize == 2)
+      fullBoundary.insert(graph.canonicalKey);
+  for (unsigned partition = 0; partition < 4; ++partition) {
+    GraphUniverseSpec shardSpec = fullSpec;
+    shardSpec.bounds.finalLayerPartitionCount = 4;
+    shardSpec.bounds.finalLayerPartitionIndex = partition;
+    shardSpec.bounds.partitionOperatorSize = 2;
+    OfflineEnumerationResult shard =
+        enumerator.enumerate(shardSpec, schemas, {i32});
+    ASSERT_TRUE(shard.isComplete());
+    EXPECT_EQ(shard.partitionOperatorSize, 2u);
+    EXPECT_EQ(shard.completePrefixGraphCount,
+              full.graphCountBySize[0] + full.graphCountBySize[1] +
+                  full.graphCountBySize[2]);
+
+    std::set<std::string> boundary;
+    for (const OfflineTypedGraph &graph : shard.graphs) {
+      partitionUnion.insert(graph.canonicalKey);
+      if (graph.operatorSize == 2)
+        boundary.insert(graph.canonicalKey);
+    }
+    // Intermediate shards retain the complete boundary layer to preserve
+    // global graph IDs. Only its expansion frontier is partition-owned.
+    EXPECT_EQ(boundary, fullBoundary);
+  }
+  EXPECT_EQ(partitionUnion, fullGraphs);
+}
+
+TEST(OfflineGraphEnumeratorTest,
+     IntermediateLayerPartitionsCoverQuotientedDeeperUniverse) {
+  MLIRContext context;
+  GraphOptimizationOptions graphOptions;
+  SmallVector<TTIRCandidateOpSchema, 4> schemas =
+      createBuiltinTTIRCandidateOpSchemas(graphOptions);
+  TTOpSemanticsRegistry semantics = createBuiltinTTOpSemanticsRegistry();
+  TensorSemanticNormalizer normalizer;
+  OfflineEnumerationOptions options;
+  options.semantics = &semantics;
+  options.normalizer = &normalizer;
+  options.quotientEquivalentOperands = true;
+  Type i32 = IntegerType::get(&context, 32);
+
+  GraphUniverseSpec fullSpec = makeScalarUniverse(/*maxNodes=*/3);
+  fullSpec.operations = {"ags.input", "arith.addi", "arith.constant",
+                         "arith.subi"};
+  OfflineEnumerationResult full =
+      OfflineTypedGraphEnumerator(options).enumerate(fullSpec, schemas,
+                                                      {i32});
+  ASSERT_TRUE(full.isComplete());
+  std::set<std::string> fullGraphs;
+  for (const OfflineTypedGraph &graph : full.graphs)
+    fullGraphs.insert(graph.canonicalKey);
+
+  std::set<std::string> partitionUnion;
+  for (unsigned partition = 0; partition < 4; ++partition) {
+    GraphUniverseSpec shardSpec = fullSpec;
+    shardSpec.bounds.finalLayerPartitionCount = 4;
+    shardSpec.bounds.finalLayerPartitionIndex = partition;
+    shardSpec.bounds.partitionOperatorSize = 2;
+    OfflineEnumerationResult shard =
+        OfflineTypedGraphEnumerator(options).enumerate(shardSpec, schemas,
+                                                        {i32});
+    ASSERT_TRUE(shard.isComplete());
+    for (const OfflineTypedGraph &graph : shard.graphs)
+      partitionUnion.insert(graph.canonicalKey);
+  }
+  EXPECT_EQ(partitionUnion, fullGraphs);
+}
+
+TEST(OfflineGraphEnumeratorTest,
      WideFinalLayerSchemasSplitBeyondLowCardinalityFirstOperand) {
   MLIRContext context;
   GraphOptimizationOptions graphOptions;
@@ -749,6 +841,37 @@ TEST(OfflineGraphEnumeratorTest,
 }
 
 TEST(OfflineGraphEnumeratorTest,
+     FinalLayerSemanticQuotientParallelRawPrefilterWithoutOperandQuotient) {
+  MLIRContext context;
+  GraphOptimizationOptions graphOptions;
+  SmallVector<TTIRCandidateOpSchema, 4> schemas =
+      createBuiltinTTIRCandidateOpSchemas(graphOptions);
+  TTOpSemanticsRegistry semantics = createBuiltinTTOpSemanticsRegistry();
+  TensorSemanticNormalizer normalizer;
+
+  // This is the mode used by a large final-layer shard when its shared
+  // prefix is replayed without building a full operand quotient.  The final
+  // layer must still be denoted in parallel, and raw exact matches must not
+  // require normalization before they are discarded.
+  OfflineEnumerationOptions options;
+  options.maxGraphs = 1000;
+  options.semantics = &semantics;
+  options.normalizer = &normalizer;
+  options.finalLayerSemanticQuotient = true;
+  options.semanticValidationJobs = 4;
+  OfflineEnumerationResult result =
+      OfflineTypedGraphEnumerator(options).enumerate(
+          makeScalarUniverse(/*maxNodes=*/1), schemas,
+          {IntegerType::get(&context, 32)});
+
+  ASSERT_TRUE(result.isSemanticCoverageComplete())
+      << result.toJSON("test-universe");
+  EXPECT_TRUE(result.semanticCatalogCompressed);
+  EXPECT_GT(result.semanticValidationGraphCount, 0u);
+  EXPECT_EQ(result.semanticValidationJobs, 4u);
+}
+
+TEST(OfflineGraphEnumeratorTest,
      SemanticFrontierCatalogDropsOnlyProvedPureIntermediateDuplicates) {
   MLIRContext context;
   GraphOptimizationOptions graphOptions;
@@ -784,6 +907,32 @@ TEST(OfflineGraphEnumeratorTest,
   EXPECT_LT(frontier.graphs.size(), baseline.graphs.size());
   EXPECT_EQ(frontier.hitGraphLimit, false);
   EXPECT_EQ(frontier.interrupted, false);
+}
+
+TEST(OfflineGraphEnumeratorTest,
+     SemanticFrontierIntermediatePartitionUsesCrossShardCoverage) {
+  MLIRContext context;
+  GraphOptimizationOptions graphOptions;
+  SmallVector<TTIRCandidateOpSchema, 4> schemas =
+      createBuiltinTTIRCandidateOpSchemas(graphOptions);
+  TTOpSemanticsRegistry semantics = createBuiltinTTOpSemanticsRegistry();
+  TensorSemanticNormalizer normalizer;
+
+  OfflineEnumerationOptions options;
+  options.semantics = &semantics;
+  options.normalizer = &normalizer;
+  options.semanticFrontierCatalogOnly = true;
+
+  GraphUniverseSpec spec = makeScalarUniverse(/*maxNodes=*/3);
+  spec.bounds.finalLayerPartitionCount = 2;
+  spec.bounds.finalLayerPartitionIndex = 0;
+  spec.bounds.partitionOperatorSize = 2;
+  OfflineEnumerationResult result =
+      OfflineTypedGraphEnumerator(options).enumerate(
+          spec, schemas, {IntegerType::get(&context, 32)});
+
+  EXPECT_TRUE(result.intermediatePartitionCoverageComplete);
+  EXPECT_TRUE(result.isSemanticCoverageComplete());
 }
 
 TEST(OfflineGraphEnumeratorTest,

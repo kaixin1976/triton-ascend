@@ -23,6 +23,7 @@
 #include "TritonToGraph/AutoGraphSolver.h"
 
 #include "mlir/AsmParser/AsmParser.h"
+#include "mlir/IR/AsmState.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseSet.h"
@@ -39,6 +40,7 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <tuple>
 #include <utility>
 
 using namespace mlir;
@@ -322,29 +324,47 @@ uint64_t TensorSemanticExpr::getStructuralHash() const {
   }
 
   llvm::SmallDenseMap<const void *, uint64_t, 16> memo;
-  std::function<uint64_t(const TensorSemanticExpr &)> compute =
-      [&](const TensorSemanticExpr &expression) -> uint64_t {
+  using WorkItem = std::pair<TensorSemanticExpr, bool>;
+  llvm::SmallVector<WorkItem, 32> worklist;
+  worklist.emplace_back(*this, false);
+  while (!worklist.empty()) {
+    WorkItem item = std::move(worklist.back());
+    worklist.pop_back();
+    TensorSemanticExpr expression = std::move(item.first);
     if (!expression)
-      return 0;
+      continue;
     const void *identity = expression.getAsOpaquePointer();
-    auto known = memo.find(identity);
-    if (known != memo.end())
-      return known->second;
-
+    if (memo.contains(identity))
+      continue;
+    ArrayRef<TensorSemanticExpr> operands = expression.getOperands();
+    if (!item.second && !operands.empty()) {
+      worklist.emplace_back(expression, true);
+      for (const TensorSemanticExpr &operand : operands)
+        if (operand && !memo.contains(operand.getAsOpaquePointer()))
+          worklist.emplace_back(operand, false);
+      continue;
+    }
     llvm::hash_code hash = llvm::hash_combine(
         static_cast<uint8_t>(expression.getKind()),
         expression.getType().getAsOpaquePointer(),
         expression.getPayload()
             ? expression.getPayload().getAsOpaquePointer()
             : nullptr,
-        expression.getOperands().size());
-    for (const TensorSemanticExpr &operand : expression.getOperands())
-      hash = llvm::hash_combine(hash, compute(operand));
-    uint64_t result = static_cast<uint64_t>(static_cast<size_t>(hash));
-    memo.try_emplace(identity, result);
-    return result;
-  };
-  return compute(*this);
+        operands.size());
+    for (const TensorSemanticExpr &operand : operands) {
+      uint64_t operandHash = 0;
+      if (operand) {
+        auto found = memo.find(operand.getAsOpaquePointer());
+        if (found != memo.end())
+          operandHash = found->second;
+      }
+      hash = llvm::hash_combine(hash, operandHash);
+    }
+    memo.try_emplace(identity,
+                     static_cast<uint64_t>(static_cast<size_t>(hash)));
+  }
+  auto found = memo.find(getAsOpaquePointer());
+  return found == memo.end() ? 0 : found->second;
 }
 
 bool TensorSemanticExpr::structurallyEquals(
@@ -361,36 +381,83 @@ bool TensorSemanticExpr::structurallyEquals(
     return true;
 
   using NodePair = std::pair<const void *, const void *>;
-  llvm::SmallDenseMap<NodePair, bool, 16> memo;
-  std::function<bool(const TensorSemanticExpr &, const TensorSemanticExpr &)>
-      compare = [&](const TensorSemanticExpr &lhs,
-                    const TensorSemanticExpr &rhs) -> bool {
-    if (lhs.getAsOpaquePointer() == rhs.getAsOpaquePointer())
-      return true;
-    if (!lhs || !rhs)
-      return false;
-
-    NodePair key{lhs.getAsOpaquePointer(), rhs.getAsOpaquePointer()};
-    auto known = memo.find(key);
-    if (known != memo.end())
-      return known->second;
-    if (lhs.getKind() != rhs.getKind() || lhs.getType() != rhs.getType() ||
-        lhs.getPayload() != rhs.getPayload() ||
-        lhs.getOperands().size() != rhs.getOperands().size()) {
-      memo.try_emplace(key, false);
-      return false;
+  using WorkItem =
+      std::tuple<TensorSemanticExpr, TensorSemanticExpr, bool>;
+  // State 1 means scheduled, 2 equal, and 3 unequal.  The explicit
+  // postorder walk avoids recursive comparison of long MemoryState chains.
+  llvm::SmallDenseMap<NodePair, uint8_t, 16> state;
+  llvm::SmallVector<WorkItem, 32> worklist;
+  NodePair root{getAsOpaquePointer(), other.getAsOpaquePointer()};
+  state.try_emplace(root, 1);
+  worklist.emplace_back(*this, other, false);
+  while (!worklist.empty()) {
+    WorkItem item = std::move(worklist.back());
+    worklist.pop_back();
+    TensorSemanticExpr lhs = std::move(std::get<0>(item));
+    TensorSemanticExpr rhs = std::move(std::get<1>(item));
+    bool expanded = std::get<2>(item);
+    if (!lhs || !rhs) {
+      NodePair key{lhs.getAsOpaquePointer(), rhs.getAsOpaquePointer()};
+      state[key] = (!lhs && !rhs) ? 2 : 3;
+      continue;
     }
+    if (lhs.getAsOpaquePointer() == rhs.getAsOpaquePointer()) {
+      state[NodePair{lhs.getAsOpaquePointer(), rhs.getAsOpaquePointer()}] = 2;
+      continue;
+    }
+    NodePair key{lhs.getAsOpaquePointer(), rhs.getAsOpaquePointer()};
+    if (!expanded) {
+      if (lhs.getKind() != rhs.getKind() || lhs.getType() != rhs.getType() ||
+          lhs.getPayload() != rhs.getPayload() ||
+          lhs.getOperands().size() != rhs.getOperands().size()) {
+        state[key] = 3;
+        continue;
+      }
+      ArrayRef<TensorSemanticExpr> lhsOperands = lhs.getOperands();
+      ArrayRef<TensorSemanticExpr> rhsOperands = rhs.getOperands();
+      if (lhsOperands.empty()) {
+        state[key] = 2;
+        continue;
+      }
+      worklist.emplace_back(lhs, rhs, true);
+      for (size_t index = lhsOperands.size(); index-- > 0;) {
+        const TensorSemanticExpr &lhsOperand = lhsOperands[index];
+        const TensorSemanticExpr &rhsOperand = rhsOperands[index];
+        if (lhsOperand && rhsOperand &&
+            lhsOperand.getAsOpaquePointer() == rhsOperand.getAsOpaquePointer())
+          continue;
+        NodePair childKey{lhsOperand.getAsOpaquePointer(),
+                          rhsOperand.getAsOpaquePointer()};
+        if (!state.contains(childKey)) {
+          state.try_emplace(childKey, 1);
+          worklist.emplace_back(lhsOperand, rhsOperand, false);
+        }
+      }
+      continue;
+    }
+
+    bool equal = true;
     for (auto [lhsOperand, rhsOperand] :
          llvm::zip_equal(lhs.getOperands(), rhs.getOperands())) {
-      if (!compare(lhsOperand, rhsOperand)) {
-        memo.try_emplace(key, false);
-        return false;
+      if (!lhsOperand || !rhsOperand) {
+        equal = !lhsOperand && !rhsOperand;
+        if (!equal)
+          break;
+        continue;
+      }
+      if (lhsOperand.getAsOpaquePointer() == rhsOperand.getAsOpaquePointer())
+        continue;
+      NodePair childKey{lhsOperand.getAsOpaquePointer(),
+                        rhsOperand.getAsOpaquePointer()};
+      auto found = state.find(childKey);
+      if (found == state.end() || found->second != 2) {
+        equal = false;
+        break;
       }
     }
-    memo.try_emplace(key, true);
-    return true;
-  };
-  return compare(*this, other);
+    state[key] = equal ? 2 : 3;
+  }
+  return state[root] == 2;
 }
 
 namespace {
@@ -533,6 +600,22 @@ static void updateFramed(llvm::SHA256 &hash, StringRef value) {
   hash.update(value);
 }
 
+// Printing an Attribute or Type through the plain `operator<<` path rebuilds a
+// context-wide AsmState (dialect interface collection + name registry) on
+// every call, which dominates offline certificate serialization profiles.
+// Semantic keys print thousands of payload attributes per denotation, so keep
+// one printer state per thread and reuse it across prints. The printed
+// spelling is unchanged, so every digest produced here stays identical.
+static AsmState &getThreadLocalAsmState(MLIRContext *context) {
+  static thread_local MLIRContext *cachedContext = nullptr;
+  static thread_local std::unique_ptr<AsmState> cachedState;
+  if (cachedContext != context) {
+    cachedState = std::make_unique<AsmState>(context, OpPrintingFlags());
+    cachedContext = context;
+  }
+  return *cachedState;
+}
+
 static std::string semanticKey(
     const TensorSemanticExpr &expression,
     llvm::DenseMap<const void *, std::string> &memo) {
@@ -545,22 +628,75 @@ static std::string semanticKey(
   if (known != memo.end())
     return known->second;
 
-  std::string header;
-  llvm::raw_string_ostream stream(header);
-  stream << stringifySemanticKind(expression.getKind()) << '\n'
-         << expression.getType() << '\n';
-  if (Attribute payload = expression.getPayload())
-    stream << payload;
-  llvm::SHA256 hash;
-  hash.update("ags-semantic-expression-v2\n");
-  updateFramed(hash, header);
-  hash.update(llvm::Twine(expression.getOperands().size()).concat("\n").str());
-  for (const TensorSemanticExpr &operand : expression.getOperands())
-    updateFramed(hash, semanticKey(operand, memo));
-  std::string digest = toHex(hash.final());
-  memo.try_emplace(expression.getAsOpaquePointer(), digest);
-  return digest;
+  // Semantic keys are used while ordering normalized expressions.  A
+  // memory-state chain from a masked store can be thousands of nodes deep;
+  // compute child digests in an explicit postorder walk instead of recursing.
+  using WorkItem = std::pair<TensorSemanticExpr, bool>;
+  llvm::SmallVector<WorkItem, 32> worklist;
+  worklist.emplace_back(expression, false);
+  while (!worklist.empty()) {
+    WorkItem item = std::move(worklist.back());
+    worklist.pop_back();
+    TensorSemanticExpr current = std::move(item.first);
+    if (!current)
+      continue;
+    const void *identity = current.getAsOpaquePointer();
+    if (memo.contains(identity))
+      continue;
+    ArrayRef<TensorSemanticExpr> operands = current.getOperands();
+    if (!item.second && !operands.empty()) {
+      worklist.emplace_back(current, true);
+      for (const TensorSemanticExpr &operand : operands)
+        if (operand && !memo.contains(operand.getAsOpaquePointer()))
+          worklist.emplace_back(operand, false);
+      continue;
+    }
+
+    std::string header;
+    llvm::raw_string_ostream stream(header);
+    Type exprType = current.getType();
+    if (exprType) {
+      AsmState &printState =
+          getThreadLocalAsmState(exprType.getContext());
+      stream << stringifySemanticKind(current.getKind()) << '\n';
+      exprType.print(stream, printState);
+      stream << '\n';
+      if (Attribute payload = current.getPayload())
+        payload.print(stream, printState);
+    } else {
+      stream << stringifySemanticKind(current.getKind()) << '\n'
+             << exprType << '\n';
+      if (Attribute payload = current.getPayload())
+        stream << payload;
+    }
+    llvm::SHA256 hash;
+    hash.update("ags-semantic-expression-v2\n");
+    updateFramed(hash, header);
+    hash.update(llvm::Twine(operands.size()).concat("\n").str());
+    for (const TensorSemanticExpr &operand : operands) {
+      if (!operand) {
+        updateFramed(hash, semanticKey(operand, memo));
+        continue;
+      }
+      auto operandDigest = memo.find(operand.getAsOpaquePointer());
+      if (operandDigest == memo.end()) {
+        // This should only be reachable for a malformed cyclic expression;
+        // retain the old invalid-node framing rather than recursing.
+        updateFramed(hash, semanticKey(TensorSemanticExpr(), memo));
+      } else {
+        updateFramed(hash, operandDigest->second);
+      }
+    }
+    memo.try_emplace(identity, toHex(hash.final()));
+  }
+  return memo.lookup(expression.getAsOpaquePointer());
 }
+
+// Set while a wide MemoryWrite chain is normalized bottom-up.  The flag is
+// thread-local because offline semantic validation may run on several worker
+// threads at once.
+static thread_local bool gProcessingMemoryWriteChain = false;
+static thread_local unsigned gNormalizationRewriteDepth = 0;
 
 static std::optional<APInt>
 getIntegerSemanticValue(const TensorSemanticExpr &expression) {
@@ -908,12 +1044,13 @@ static TensorSemanticExpr simplifyUnderTrueCondition(
     }
   }
   if (expression.getKind() == TensorSemanticKind::SignedRemainder &&
-      expression.getOperands().size() == 2 &&
-      isKnownNonNegative(expression.getOperands()[0]) &&
-      conditionContainsSignedUpperBound(condition,
-                                        expression.getOperands()[0],
-                                        expression.getOperands()[1]))
-    return expression.getOperands()[0];
+      expression.getOperands().size() == 2) {
+    bool nonNegative = isKnownNonNegative(expression.getOperands()[0]);
+    bool upperBound = conditionContainsSignedUpperBound(
+        condition, expression.getOperands()[0], expression.getOperands()[1]);
+    if (nonNegative && upperBound)
+      return expression.getOperands()[0];
+  }
   if (expression.getKind() == TensorSemanticKind::SignedRemainder &&
       expression.getOperands().size() == 2 &&
       conditionProvesNonZero(condition, expression.getOperands()[1]) &&
@@ -1828,6 +1965,33 @@ static bool flattenMemoryWrites(const TensorSemanticExpr &expression,
   return true;
 }
 
+// Deep denotations are common for wide masked memory operations.  Applying
+// every algebraic rewrite to such a tree repeatedly can dominate enumeration
+// time, while skipping a rewrite is conservative: it only leaves the
+// expression less canonical and cannot create an unsound equivalence.  Count
+// unique nodes iteratively so this guard itself cannot overflow the stack.
+static bool exceedsSemanticNormalizationBudget(
+    const TensorSemanticExpr &expression, unsigned budget = 4096) {
+  if (!expression)
+    return false;
+  SmallVector<TensorSemanticExpr, 64> worklist;
+  llvm::DenseSet<const void *> visited;
+  worklist.push_back(expression);
+  unsigned visitedCount = 0;
+  while (!worklist.empty()) {
+    TensorSemanticExpr current = std::move(worklist.back());
+    worklist.pop_back();
+    if (!current || !visited.insert(current.getAsOpaquePointer()).second)
+      continue;
+    if (++visitedCount > budget)
+      return true;
+    for (const TensorSemanticExpr &operand : current.getOperands())
+      if (operand)
+        worklist.push_back(operand);
+  }
+  return false;
+}
+
 static std::optional<TensorSemanticExpr> collapseGroupedMemoryWrites(
     const TensorSemanticExpr &expression,
     const TensorSemanticExpr &groupedLaunch,
@@ -1915,6 +2079,45 @@ TensorSemanticExpr TensorSemanticNormalizer::normalizeExpr(
   auto known = memo.find(expression.getAsOpaquePointer());
   if (known != memo.end())
     return known->second;
+
+  // A static masked store is represented as a MemoryWrite chain with one
+  // node per lane.  Normalize that chain bottom-up before entering the
+  // general recursive normalizer.  Each parent then finds its state operand
+  // in `memo`, so the call stack stays shallow even for wide tensors.
+  if (!gProcessingMemoryWriteChain &&
+      expression.getKind() == TensorSemanticKind::MemoryWrite) {
+    SmallVector<TensorSemanticExpr, 32> memoryWriteChain;
+    TensorSemanticExpr base = expression;
+    while (base && base.getKind() == TensorSemanticKind::MemoryWrite &&
+           !base.getOperands().empty()) {
+      memoryWriteChain.push_back(base);
+      base = base.getOperands().front();
+    }
+    if (memoryWriteChain.size() >= 64) {
+      gProcessingMemoryWriteChain = true;
+      normalizeExpr(base, proof, resultShape, resultIndices, memo,
+                    orderingKeys);
+      for (auto iterator = memoryWriteChain.rbegin();
+           iterator != memoryWriteChain.rend(); ++iterator)
+        normalizeExpr(*iterator, proof, resultShape, resultIndices, memo,
+                      orderingKeys);
+      gProcessingMemoryWriteChain = false;
+      auto normalized = memo.find(expression.getAsOpaquePointer());
+      if (normalized != memo.end())
+        return normalized->second;
+    }
+  }
+
+  // The explicit chain pass above owns the traversal of a wide MemoryWrite
+  // state.  Applying the generic node budget to each suffix would make the
+  // pass return the original deep suffix before its guarded operands are
+  // simplified.  Keep the budget for ordinary trees, while allowing the
+  // bounded, iterative chain pass to finish its work.
+  if (!gProcessingMemoryWriteChain &&
+      exceedsSemanticNormalizationBudget(expression)) {
+    memo.try_emplace(expression.getAsOpaquePointer(), expression);
+    return expression;
+  }
   TensorSemanticExpr normalized = normalizeExprUncached(
       expression, proof, resultShape, resultIndices, memo, orderingKeys);
   memo.try_emplace(expression.getAsOpaquePointer(), normalized);
@@ -2590,6 +2793,19 @@ TensorSemanticExpr TensorSemanticNormalizer::normalizeExprUncached(
           simplifyUnderTrueCondition(operands[1], operands[3]);
       TensorSemanticExpr guardedValue =
           simplifyUnderTrueCondition(operands[2], operands[3]);
+      // The explicit wide-write pass deliberately avoids re-entering the
+      // whole MemoryWrite node: doing so would walk its already-normalized
+      // state suffix again.  The guarded address/value are independent local
+      // expressions, though, and may expose a Select(true, ...) after the
+      // branch-local simplification (notably for a masked load feeding the
+      // store).  Normalize just those local expressions before rebuilding the
+      // state node.
+      if (!guardedPointer.structurallyEquals(operands[1]))
+        guardedPointer = normalizeExpr(guardedPointer, proof, resultShape,
+                                       resultIndices, memo, orderingKeys);
+      if (!guardedValue.structurallyEquals(operands[2]))
+        guardedValue = normalizeExpr(guardedValue, proof, resultShape,
+                                     resultIndices, memo, orderingKeys);
       if (!guardedPointer.structurallyEquals(operands[1]) ||
           !guardedValue.structurallyEquals(operands[2]))
         normalized = TensorSemanticExpr::operation(
@@ -2638,12 +2854,13 @@ TensorSemanticExpr TensorSemanticNormalizer::normalizeExprUncached(
          operands[0].getOperands().size() == 4)) {
       ArrayRef<TensorSemanticExpr> previous = operands[0].getOperands();
       const TensorSemanticExpr &previousPointer = previous[1];
-      const TensorSemanticExpr &currentPointer = operands[1];
+      ArrayRef<TensorSemanticExpr> current = normalized.getOperands();
+      const TensorSemanticExpr &currentPointer = current[1];
       if (areProvablyDistinctPointers(previousPointer, currentPointer) &&
           semanticKey(previousPointer, orderingKeys) >
               semanticKey(currentPointer, orderingKeys)) {
         SmallVector<TensorSemanticExpr, 4> innerOperands = {previous[0]};
-        innerOperands.append(operands.begin() + 1, operands.end());
+        innerOperands.append(current.begin() + 1, current.end());
         TensorSemanticExpr inner = TensorSemanticExpr::operation(
             TensorSemanticKind::MemoryWrite, expression.getType(),
             innerOperands, expression.getPayload());
@@ -3432,8 +3649,24 @@ TensorSemanticExpr TensorSemanticNormalizer::normalizeExprUncached(
     if (normalizedToClosedForm ||
         normalized.structurallyEquals(recursivelyNormalizedOperands))
       return normalized;
-    return normalizeExpr(normalized, proof, resultShape, resultIndices, memo,
-                         orderingKeys);
+    // During the explicit MemoryWrite-chain pass, one local rewrite is
+    // enough for each node.  Re-entering here would recursively re-normalize
+    // every ancestor of the chain and overflow the host stack.
+    if (!(gProcessingMemoryWriteChain &&
+          expression.getKind() == TensorSemanticKind::MemoryWrite)) {
+      // Some validity predicates are long Select chains.  A local rewrite
+      // can expose another local rewrite at every level; cap only this
+      // re-entry path so the proof remains sound while the host stack stays
+      // bounded.  Child normalization and semantic comparison are unaffected.
+      if (gNormalizationRewriteDepth < 64) {
+        ++gNormalizationRewriteDepth;
+        TensorSemanticExpr rewritten = normalizeExpr(
+            normalized, proof, resultShape, resultIndices, memo, orderingKeys);
+        --gNormalizationRewriteDepth;
+        return rewritten;
+      }
+    }
+    return normalized;
   }
   // Preserve the original DAG node when normalization made no structural
   // change.  Prefix replay keeps denotations for every operand e-class; deep
@@ -4339,12 +4572,12 @@ std::string SemanticEquivalenceProof::getStableHash() const {
   stream << "|domains=";
   for (GraphSemanticDomain domain : verifiedDomains)
     stream << stringifyGraphSemanticDomain(domain) << ',';
-  for (const SemanticProofStep &step : steps) {
-    stream << "|step=" << step.reason << ':';
-    step.before.print(stream);
-    stream << "->";
-    step.after.print(stream);
-  }
+  // Proof steps record HOW equality was established and stay in the JSON
+  // certificate for auditability, but they must not contribute to proof
+  // identity: the full normalization path emits rewrite steps while the
+  // structural-equality fast path emits none for the very same claim, so a
+  // replay of a persisted certificate would always hash differently and fail
+  // closed. Identity is the semantic claim: normal forms, domains, backend.
   stream.flush();
 
   uint64_t hash = UINT64_C(14695981039346656037);

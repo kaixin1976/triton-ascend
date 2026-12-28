@@ -1,3 +1,14 @@
+# This directory is configured from the Triton root (rather than as a child of
+# third_party/ascend), so inherit the backend's public and generated headers
+# explicitly.  Without these paths a fresh build only works when an old
+# triton-ags-rulegen binary happens to be left in the build tree.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../include)
+include_directories(${CMAKE_CURRENT_BINARY_DIR}/../include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../lib)
+# Add the AscendNPU-IR submodule's source and generated headers explicitly.
+include_directories(${ASCENDNPU_IR_SRC_DIR}/bishengir/include)
+include_directories(${CMAKE_CURRENT_BINARY_DIR}/../AscendNPU-IR/bishengir/include)
+
 get_property(triton_libs GLOBAL PROPERTY TRITON_LIBS)
 
 # triton-mlir-opt: Triton-Ascend optimizer combining MLIR and BishengIR dialects
@@ -17,6 +28,7 @@ target_link_libraries(triton-mlir-opt PRIVATE
   BiShengIRHACCDialect
   BiShengIRHFusionDialect
   BiShengIRHIVMDialect
+  MLIRAVEDialect
   BiShengIRMathExtDialect
   BiShengIRMemRefExtDialect
   BiShengIRScopeDialect
@@ -401,6 +413,10 @@ add_custom_target(ags-full-catalog-coverage-audit
   USES_TERMINAL
   COMMENT "Audit every registered TTIR-stage OP against declarative AGS semantics")
 
+# Manual-12 production shards do not impose a graph-count or wall-time
+# cutoff. They retain RuleDB-size and RSS safeguards; a partial shard must be
+# reported as incomplete instead of being silently accepted.
+#
 # Rank-1 linear masked-memory candidate closure.  The wrapped-address source
 # graph is absent from this universe; C04 is accepted only when its full
 # MemoryState denotation independently normalizes to one of these cheaper
@@ -419,9 +435,9 @@ add_custom_target(ags-linear-masked-memory-audit
     --z3-proof-timeout-ms=100
     --z3-proof-retry-timeout-ms=10000
     --z3-proof-bitblast-timeout-ms=0
-    --max-enumerated-graphs=10000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=2147483648
-    --max-rulegen-wall-ms=7200000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=34359738368
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-linear-masked-memory-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-linear-masked-memory-coverage.json
@@ -434,7 +450,7 @@ add_custom_target(ags-linear-masked-memory-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-linear-masked-memory.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-modulo-mask.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-linear-masked-memory.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-linear-masked-memory.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-linear-masked-memory-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-modulo-mask.mlir
@@ -452,18 +468,19 @@ add_custom_target(ags-rank2-linear-masked-memory-audit
     --universe
     ${CMAKE_SOURCE_DIR}/third_party/ascend/configs/ags/universes/BuiltinRank2LinearMaskedMemoryEnumerationUniverse.json
     --enumerate
+    --semantic-frontier-catalog-only
     --quotient-equivalent-operands
     --fingerprint
     --fingerprint-models=16
     --fingerprint-jobs=32
     --prove
-    --z3-proof-timeout-ms=100
-    --z3-proof-retry-timeout-ms=10000
+    --z3-proof-timeout-ms=5000
+    --z3-proof-retry-timeout-ms=60000
     --z3-proof-bitblast-timeout-ms=0
-    --max-enumerated-graphs=10000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=2147483648
-    --max-rulegen-wall-ms=7200000
-    --max-rulegen-observed-rss-bytes=34359738368
+    --max-rulegen-wall-ms=0
+    --max-rulegen-observed-rss-bytes=644245094400
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-linear-memory-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-linear-memory-coverage.json
     --enumeration-output=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-linear-memory-enumeration.json
@@ -475,7 +492,7 @@ add_custom_target(ags-rank2-linear-masked-memory-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-linear-memory.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-modulo-mask.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-linear-memory.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-linear-memory.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-linear-memory-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-modulo-mask.mlir
@@ -497,11 +514,12 @@ add_custom_target(ags-store-coalescing-audit
     --enumerate
     --fingerprint
     --fingerprint-models=16
+    --fingerprint-jobs=32
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
-    --max-rulegen-observed-rss-bytes=17179869184
+    --max-rulegen-wall-ms=0
+    --max-rulegen-observed-rss-bytes=34359738368
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-store-coalescing-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-store-coalescing-coverage.json
     --enumeration-output=${CMAKE_CURRENT_BINARY_DIR}/ags-store-coalescing-enumeration.json
@@ -512,7 +530,7 @@ add_custom_target(ags-store-coalescing-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-store-coalescing.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-store-coalescing.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-store-coalescing.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-store-coalescing.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-store-coalescing-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-store-coalescing.mlir
@@ -535,11 +553,12 @@ add_custom_target(ags-indirect-memory-audit
     --quotient-equivalent-operands
     --fingerprint
     --fingerprint-models=16
+    --fingerprint-jobs=32
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
-    --max-rulegen-observed-rss-bytes=17179869184
+    --max-rulegen-wall-ms=0
+    --max-rulegen-observed-rss-bytes=34359738368
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-indirect-memory-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-indirect-memory-coverage.json
     --enumeration-output=${CMAKE_CURRENT_BINARY_DIR}/ags-indirect-memory-enumeration.json
@@ -550,7 +569,7 @@ add_custom_target(ags-indirect-memory-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-indirect-memory.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-indirect-memory.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-indirect-memory.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-indirect-memory.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-indirect-memory-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-indirect-memory.mlir
@@ -574,9 +593,9 @@ add_custom_target(ags-stride-memory-rank1-audit
     --fingerprint
     --fingerprint-models=16
     --prove
-    --max-enumerated-graphs=10000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=2147483648
-    --max-rulegen-wall-ms=7200000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=34359738368
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-stride-memory-rank1-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-stride-memory-rank1-coverage.json
@@ -588,7 +607,7 @@ add_custom_target(ags-stride-memory-rank1-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-stride-memory-rank1.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-stride-memory.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-stride-memory-rank1.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-stride-memory-rank1.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-stride-memory-rank1-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-stride-memory.mlir
@@ -612,9 +631,9 @@ add_custom_target(ags-launch-partition-audit
     --fingerprint
     --fingerprint-models=16
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=17179869184
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-launch-partition-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-launch-partition-coverage.json
@@ -626,7 +645,7 @@ add_custom_target(ags-launch-partition-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-launch-partition.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-launch-partition.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-launch-partition.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-launch-partition.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-launch-partition-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-launch-partition.mlir
@@ -645,9 +664,9 @@ add_custom_target(ags-guarded-launch-partition-audit
     --fingerprint
     --fingerprint-models=16
     --prove
-    --max-enumerated-graphs=10000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=2147483648
-    --max-rulegen-wall-ms=7200000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=34359738368
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-guarded-launch-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-guarded-launch-coverage.json
@@ -659,7 +678,7 @@ add_custom_target(ags-guarded-launch-partition-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-guarded-launch.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-guarded-launch-partition.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-guarded-launch.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-guarded-launch.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-guarded-launch-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-guarded-launch-partition.mlir
@@ -681,9 +700,9 @@ add_custom_target(ags-buffer-transaction-audit
     --fingerprint
     --fingerprint-models=16
     --prove
-    --max-enumerated-graphs=1000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=33554432
-    --max-rulegen-wall-ms=120000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=2147483648
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-audit-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-audit-coverage.json
@@ -695,7 +714,7 @@ add_custom_target(ags-buffer-transaction-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-audit.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-buffer-copy.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-audit.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-audit.agsdb"
     --merge-concat-load-buffer
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-audit-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
@@ -718,9 +737,9 @@ add_custom_target(ags-buffer-merge-audit
     --fingerprint
     --fingerprint-models=16
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=17179869184
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-merge-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-merge-coverage.json
@@ -732,7 +751,7 @@ add_custom_target(ags-buffer-merge-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-merge.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-buffer-merge.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-merge.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-merge.agsdb"
     --merge-concat-load-buffer
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-buffer-merge-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
@@ -768,7 +787,7 @@ add_custom_target(ags-atomic-transaction-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-atomic-audit.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-atomic.mlir
-    "--graph-optimize=rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-atomic-audit.agsdb"
+    "--graph-optimize=rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-atomic-audit.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-atomic-audit-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-atomic.mlir
@@ -809,13 +828,13 @@ add_custom_target(ags-integer-value-candidate-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-integer-value.agsdb
     --aggregate-output=${CMAKE_CURRENT_BINARY_DIR}/ags-integer-value-partitions.json
     --fingerprint-models=16
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=17179869184
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-narrow-unsigned.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 narrow-unsigned-rule-mask=0 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-integer-value.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 narrow-unsigned-rule-mask=0 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-integer-value.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-integer-value-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-narrow-unsigned.mlir
@@ -837,9 +856,9 @@ add_custom_target(ags-reduction-candidate-audit
     --fingerprint
     --fingerprint-models=16
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=17179869184
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction-coverage.json
@@ -857,7 +876,7 @@ add_custom_target(ags-reduction-candidate-audit
     --output=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction-stage-cost-audit.json
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-histogram.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-reduction-histogram-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-histogram.mlir
@@ -865,7 +884,7 @@ add_custom_target(ags-reduction-candidate-audit
     --input-file=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction-histogram-optimized.mlir
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-diagonal.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-reduction.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-reduction-diagonal-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-diagonal.mlir
@@ -888,9 +907,9 @@ add_custom_target(ags-pointwise-permutation-audit
     --fingerprint
     --fingerprint-models=16
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=17179869184
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-pointwise-permutation-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-pointwise-permutation-coverage.json
@@ -902,7 +921,7 @@ add_custom_target(ags-pointwise-permutation-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-pointwise-permutation.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-transpose-pointwise.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-pointwise-permutation.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-pointwise-permutation.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-pointwise-permutation-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-transpose-pointwise.mlir
@@ -914,6 +933,8 @@ add_custom_target(ags-pointwise-permutation-audit
 # Joint Value/Index/Memory closure for loads, stores and rank-2 permutations.
 # The same generic enumerator explores every legal operand combination; this
 # shard exists to keep the stateful Cartesian product auditable and bounded.
+# Keep denotation/fingerprint/proof workers parallel; the same setting also
+# enables the enumerator's deferred final-layer semantic validation path.
 add_custom_target(ags-memory-permutation-audit
   COMMAND $<TARGET_FILE:triton-ags-rulegen>
     ${AGS_ASCEND_950DT_STAGE_MODEL_ARGS}
@@ -923,10 +944,11 @@ add_custom_target(ags-memory-permutation-audit
     --quotient-equivalent-operands
     --fingerprint
     --fingerprint-models=16
+    --fingerprint-jobs=32
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=17179869184
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-memory-permutation-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-memory-permutation-coverage.json
@@ -938,7 +960,7 @@ add_custom_target(ags-memory-permutation-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-memory-permutation.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-load-store-transpose.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-memory-permutation.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-memory-permutation.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-memory-permutation-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-load-store-transpose.mlir
@@ -960,10 +982,11 @@ add_custom_target(ags-masked-memory-permutation-audit
     --quotient-equivalent-operands
     --fingerprint
     --fingerprint-models=16
+    --fingerprint-jobs=32
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=17179869184
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-masked-memory-permutation-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-masked-memory-permutation-coverage.json
@@ -975,7 +998,7 @@ add_custom_target(ags-masked-memory-permutation-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-masked-memory-permutation.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-load-store-transpose.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-masked-memory-permutation.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-masked-memory-permutation.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-masked-memory-permutation-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-load-store-transpose.mlir
@@ -999,10 +1022,11 @@ add_custom_target(ags-rank2-memory-layout-audit
     --quotient-equivalent-operands
     --fingerprint
     --fingerprint-models=16
+    --fingerprint-jobs=32
     --prove
-    --max-enumerated-graphs=20000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=2147483648
-    --max-rulegen-wall-ms=7200000
+    --max-rulegen-wall-ms=0
     --max-rulegen-observed-rss-bytes=34359738368
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-memory-layout-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-memory-layout-coverage.json
@@ -1014,7 +1038,7 @@ add_custom_target(ags-rank2-memory-layout-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-memory-layout.agsdb
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-load-store-transpose.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-memory-layout.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-memory-layout.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-rank2-memory-layout-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-load-store-transpose.mlir
@@ -1027,9 +1051,10 @@ add_custom_target(ags-rank2-memory-layout-audit
 # A production, exhaustive depth-1 layer over every constructible declarative
 # semantic.  Family shards below/above explore deeper graphs, but this shard
 # prevents an OP from being present only in a reachability smoke test and never
-# entering the shipped RuleDB.  The online input is deliberately not part of
-# the universe and exercises semantic-normal-form lookup rather than an exact
-# topology entry.
+# entering the shipped RuleDB.  Graph-count and wall-time limits are disabled;
+# only the explicit RuleDB/RSS budgets remain.  The online input is deliberately
+# not part of the universe and exercises semantic-normal-form lookup rather
+# than an exact topology entry.
 add_custom_target(ags-production-all-ops-depth1-audit
   COMMAND $<TARGET_FILE:triton-ags-rulegen>
     ${AGS_ASCEND_950DT_STAGE_MODEL_ARGS}
@@ -1041,10 +1066,10 @@ add_custom_target(ags-production-all-ops-depth1-audit
     --fingerprint-models=16
     --fingerprint-jobs=32
     --prove
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=1073741824
-    --max-rulegen-wall-ms=3600000
-    --max-rulegen-observed-rss-bytes=17179869184
+    --max-rulegen-wall-ms=0
+    --max-rulegen-observed-rss-bytes=34359738368
     --resource-output=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth1-resources.json
     --coverage-output=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth1-coverage.json
     --enumeration-output=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth1-enumeration.json
@@ -1066,7 +1091,7 @@ add_custom_target(ags-production-all-ops-depth1-audit
     --output=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth1-completeness.json
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-catalog-identity.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth1.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth1.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth1-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-catalog-identity.mlir
@@ -1085,6 +1110,8 @@ add_custom_target(ags-production-all-ops-depth1-audit
 # once.
 # The aggregate report rejects missing/duplicate indices, divergent prefixes,
 # unrealized schema unions and any resource/completeness failure before merge.
+# Shards have no graph-count or wall-time cutoff; RuleDB size and RSS remain
+# hard resource guards, and any interrupted shard blocks the aggregate merge.
 add_custom_target(ags-production-all-ops-depth2-audit
   COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_SOURCE_DIR}/.codex-bench/ags_partitioned_rule_db_build.py
@@ -1105,13 +1132,13 @@ add_custom_target(ags-production-all-ops-depth2-audit
     --rule-db-output=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth2.agsdb
     --aggregate-output=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth2-partitions.json
     --fingerprint-models=16
-    --max-enumerated-graphs=5000000
+    --max-enumerated-graphs=0
     --max-rule-db-bytes=2147483648
-    --max-rulegen-wall-ms=3600000
-    --max-rulegen-observed-rss-bytes=17179869184
+    --max-rulegen-wall-ms=0
+    --max-rulegen-observed-rss-bytes=34359738368
   COMMAND $<TARGET_FILE:triton-opt>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-catalog-identity.mlir
-    "--graph-optimize=compile-on-910-95=true rule-mask=2048 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth2.agsdb"
+    "--graph-optimize=compile-on-910-95=true rule-mask=1024 auto-graph-rule-database=${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth2.agsdb"
     -o ${CMAKE_CURRENT_BINARY_DIR}/ags-production-all-ops-depth2-optimized.mlir
   COMMAND $<TARGET_FILE:FileCheck>
     ${CMAKE_SOURCE_DIR}/third_party/ascend/unittest/Conversion/General/TritonToGraph/graph-optimize-auto-solver-catalog-identity.mlir

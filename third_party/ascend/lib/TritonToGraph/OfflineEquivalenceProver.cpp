@@ -26,14 +26,23 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
 #include <limits>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 using namespace mlir;
 using namespace mlir::triton::cfg;
@@ -310,6 +319,12 @@ void OfflineEquivalenceProofResult::writeJSON(
                    static_cast<int64_t>(exactPostRefinementComparisons));
     json.attribute("exact_post_refinement_proved",
                    static_cast<int64_t>(exactPostRefinementProved));
+    json.attribute("key_consolidation_raw_slots",
+                   static_cast<int64_t>(keyConsolidationRawSlots));
+    json.attribute("key_consolidation_slots",
+                   static_cast<int64_t>(keyConsolidationSlots));
+    json.attribute("key_consolidation_expanded",
+                   static_cast<int64_t>(keyConsolidationExpanded));
     json.attribute("resolved_proof_cache_hits",
                    static_cast<int64_t>(resolvedProofCacheHits));
     json.attribute("resolved_proof_cache_rejected",
@@ -387,12 +402,39 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
                : oracle.comparePrimary(lhs, rhs);
   };
 
-  uint64_t workItems = 0;
+  // The optional probe log records exact-probe decisions and quotient pair
+  // evaluations. Compare runs by sorting on (bucket, round, pivot, member).
+  std::ofstream probeLogFile;
+  std::mutex probeLogMutex;
+  if (const char *probeLogPath = ::getenv("TG_PROBE_LOG"))
+    probeLogFile.open(probeLogPath, std::ios::app | std::ios::binary);
+  auto probeLog = [&](char tag, unsigned bucketIndex, unsigned round,
+                      unsigned pivotGraphId, unsigned memberGraphId,
+                      int status) {
+    if (!probeLogFile.is_open())
+      return;
+    std::lock_guard<std::mutex> lock(probeLogMutex);
+    probeLogFile << tag << " bucket=" << bucketIndex << " round=" << round
+                 << " pivot=" << pivotGraphId << " member=" << memberGraphId
+                 << " status=" << status << "\n";
+    probeLogFile.flush();
+  };
+
+  std::atomic<uint64_t> workItems{0};
+  std::atomic<bool> stopInterrupted{false};
+  std::mutex stopCheckMutex;
   auto shouldStop = [&]() {
-    if (!options.shouldStop || (workItems++ & 1023) != 0)
+    if (stopInterrupted.load(std::memory_order_relaxed))
+      return true;
+    if (!options.shouldStop ||
+        (workItems.fetch_add(1, std::memory_order_relaxed) & 1023) != 0)
       return false;
+    std::lock_guard<std::mutex> lock(stopCheckMutex);
+    if (stopInterrupted.load(std::memory_order_relaxed))
+      return true;
     if (!options.shouldStop())
       return false;
+    stopInterrupted.store(true, std::memory_order_relaxed);
     result.interrupted = true;
     return true;
   };
@@ -410,16 +452,19 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
     bool counterexampleRefuted = false;
   };
   struct CachedCounterexampleFingerprint {
-    bool computed = false;
+    std::atomic<bool> computed{false};
     std::optional<std::string> signature;
     std::string reason;
   };
   std::vector<CachedCounterexampleFingerprint> counterexampleFingerprints(
       fingerprints.denotations.size());
+  std::mutex counterexampleFingerprintMutex;
   std::vector<std::shared_ptr<const std::string>> stableDenotationKeys(
       fingerprints.denotations.size());
+  std::mutex stableDenotationKeyMutex;
   auto getStableDenotationKey =
       [&](unsigned graphId) -> const std::shared_ptr<const std::string> & {
+    std::lock_guard<std::mutex> lock(stableDenotationKeyMutex);
     std::shared_ptr<const std::string> &cached = stableDenotationKeys[graphId];
     if (!cached)
       cached = std::make_shared<const std::string>(
@@ -437,7 +482,29 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
   llvm::DenseSet<uint64_t> resolvedProofCacheKeys;
   llvm::DenseSet<uint64_t> loadedResolvedProofCacheKeys;
   llvm::DenseMap<uint64_t, unsigned> pendingProofCacheIndices;
+  const bool retainResolvedProofCache =
+      options.retainResolvedProofCache || options.resolvedProofCache ||
+      options.resolvedProofCacheCheckpoint;
   result.resolvedProofCache.graphCount = graphs.size();
+  if (!options.resolvedProofCacheUniverseHash.empty())
+    result.resolvedProofCache.universeHash =
+        options.resolvedProofCacheUniverseHash;
+
+  // Crash-safety checkpoint cadence. The clock starts when the proof stage
+  // begins, so the first snapshot lands one full interval into the run.
+  std::mutex resolvedProofCacheMutex;
+  auto lastResolvedProofCacheCheckpoint = std::chrono::steady_clock::now();
+  auto maybeCheckpointResolvedProofCache = [&]() {
+    if (!options.resolvedProofCacheCheckpoint ||
+        options.resolvedProofCacheCheckpointSeconds == 0)
+      return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastResolvedProofCacheCheckpoint <
+        std::chrono::seconds(options.resolvedProofCacheCheckpointSeconds))
+      return;
+    lastResolvedProofCacheCheckpoint = now;
+    options.resolvedProofCacheCheckpoint(result.resolvedProofCache);
+  };
 
   auto retirePendingProof = [&](uint64_t key) {
     if (!pendingProofCacheIndices.erase(key))
@@ -448,6 +515,9 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
 
   auto rememberPendingProof = [&](unsigned lhsGraphId, unsigned rhsGraphId,
                                   StringRef reason) {
+    if (!retainResolvedProofCache)
+      return;
+    std::lock_guard<std::mutex> lock(resolvedProofCacheMutex);
     const uint64_t key = pairKey(lhsGraphId, rhsGraphId);
     if (resolvedProofCacheKeys.contains(key))
       return;
@@ -472,14 +542,23 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
         key, result.resolvedProofCache.pendingPairs.size());
     result.resolvedProofCache.pendingPairs.push_back(std::move(pending));
     ++result.pendingProofCacheRemaining;
+    // Unknown pairs also make forward progress worth snapshotting: a kill
+    // mid-budget would otherwise re-run their full retry chain.
+    maybeCheckpointResolvedProofCache();
   };
 
   auto rememberResolvedProof = [&](unsigned lhsGraphId, unsigned rhsGraphId,
-                                   const SemanticProofResult &proof) {
-    if (proof.status == SemanticProofStatus::Unknown)
+                                   const SemanticProofResult &proof,
+                                   const OfflineSemanticProofPair *evaluated =
+                                       nullptr) {
+    if (proof.status == SemanticProofStatus::Unknown ||
+        (proof.status == SemanticProofStatus::Proved && !proof.proof))
       return;
+    std::lock_guard<std::mutex> lock(resolvedProofCacheMutex);
     const uint64_t key = pairKey(lhsGraphId, rhsGraphId);
     if (!resolvedProofCacheKeys.insert(key).second)
+      return;
+    if (!retainResolvedProofCache)
       return;
     OfflineSemanticProofPair pair;
     pair.lhsGraphId = lhsGraphId;
@@ -488,15 +567,17 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
     pair.rhsGraphKey = graphs[rhsGraphId].canonicalKey;
     pair.status = proof.status;
     if (proof.status == SemanticProofStatus::Proved) {
-      if (!proof.proof) {
-        resolvedProofCacheKeys.erase(key);
-        return;
+      if (evaluated) {
+        pair.proofHash = evaluated->proofHash;
+        pair.proofCertificate = evaluated->proofCertificate;
+      } else {
+        pair.proofHash = proof.proof->getStableHash();
+        pair.proofCertificate = proof.proof->toJSON();
       }
-      pair.proofHash = proof.proof->getStableHash();
-      pair.proofCertificate = proof.proof->toJSON();
     }
     retirePendingProof(key);
     result.resolvedProofCache.pairs.push_back(std::move(pair));
+    maybeCheckpointResolvedProofCache();
   };
 
   if (options.resolvedProofCache) {
@@ -620,133 +701,294 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
         result.interrupted = true;
         return result;
       }
+      // Long batches of pending-frontier replays can run without any new
+      // pending/resolved insertions; checkpoint on the batch boundary too.
+      maybeCheckpointResolvedProofCache();
     }
   }
   auto getCounterexampleFingerprint =
       [&](unsigned graphId) -> const CachedCounterexampleFingerprint & {
     CachedCounterexampleFingerprint &cached =
         counterexampleFingerprints[graphId];
-    if (!cached.computed) {
-      cached.computed = true;
+    if (cached.computed.load(std::memory_order_acquire))
+      return cached;
+    std::lock_guard<std::mutex> lock(counterexampleFingerprintMutex);
+    if (!cached.computed.load(std::memory_order_relaxed)) {
       cached.signature =
           OfflineSemanticFingerprinter::fingerprintDenotationRange(
               *fingerprints.denotations[graphId], fingerprints.modelCount,
               options.additionalCounterexampleModels, cached.reason);
       result.counterexampleModelEvaluations +=
           options.additionalCounterexampleModels;
+      cached.computed.store(true, std::memory_order_release);
     }
     return cached;
   };
-  auto evaluatePair = [&](unsigned lhsGraphId, unsigned rhsGraphId,
-                          bool replaySerializedCertificate = true)
-      -> PairEvaluation {
-    PairEvaluation evaluation;
-    OfflineSemanticProofPair &pair = evaluation.pair;
-    pair.lhsGraphId = lhsGraphId;
-    pair.rhsGraphId = rhsGraphId;
-    if (pair.lhsGraphId >= fingerprints.denotations.size() ||
-        pair.rhsGraphId >= fingerprints.denotations.size() ||
-        !fingerprints.denotations[pair.lhsGraphId] ||
-        !fingerprints.denotations[pair.rhsGraphId]) {
-      pair.reason = "denotation unavailable after fingerprinting";
-      pair.status = SemanticProofStatus::Unknown;
-      return evaluation;
-    }
+  // G12: tri-state outcome of one pair comparison plus the serial path that
+  // produced it. Workers compute these concurrently during parallel closure
+  // evaluation; every cache write stays on the replaying thread so cache
+  // contents and emission order match the serial schedule exactly.
+  enum class PairOutcomeKind {
+    DenotationUnavailable,
+    CounterexampleRefuted,
+    ExactCacheHit,
+    SymbolicCacheHit,
+    FreshCompare,
+  };
+  struct PairOutcome {
+    PairOutcomeKind kind = PairOutcomeKind::FreshCompare;
+    SemanticProofResult proof;
+  };
 
+  // Pure, read-only outcome computation for one pair. Mirrors the outcome
+  // path of the serial evaluatePair (denotation guards, counterexample
+  // filter, probe-cache reads, oracle call). The counterexample memo publishes
+  // computed fingerprints once, so parallel readers can reuse them directly.
+  auto computePairOutcome =
+      [&](unsigned lhsGraphId, unsigned rhsGraphId,
+          llvm::DenseMap<uint64_t, SemanticProofStatus> *localSymbolicCache =
+              nullptr) -> PairOutcome {
+    PairOutcome outcome;
+    if (lhsGraphId >= fingerprints.denotations.size() ||
+        rhsGraphId >= fingerprints.denotations.size() ||
+        !fingerprints.denotations[lhsGraphId] ||
+        !fingerprints.denotations[rhsGraphId]) {
+      outcome.kind = PairOutcomeKind::DenotationUnavailable;
+      outcome.proof.status = SemanticProofStatus::Unknown;
+      outcome.proof.reason = "denotation unavailable after fingerprinting";
+      return outcome;
+    }
     bool sameExactDenotation =
-        pair.lhsGraphId < fingerprints.exactDenotationGroupIds.size() &&
-        pair.rhsGraphId < fingerprints.exactDenotationGroupIds.size() &&
-        fingerprints.exactDenotationGroupIds[pair.lhsGraphId] ==
-            fingerprints.exactDenotationGroupIds[pair.rhsGraphId];
+        lhsGraphId < fingerprints.exactDenotationGroupIds.size() &&
+        rhsGraphId < fingerprints.exactDenotationGroupIds.size() &&
+        fingerprints.exactDenotationGroupIds[lhsGraphId] ==
+            fingerprints.exactDenotationGroupIds[rhsGraphId];
     if (!sameExactDenotation &&
         options.additionalCounterexampleModels != 0) {
       const CachedCounterexampleFingerprint &lhsFingerprint =
-          getCounterexampleFingerprint(pair.lhsGraphId);
+          getCounterexampleFingerprint(lhsGraphId);
       const CachedCounterexampleFingerprint &rhsFingerprint =
-          getCounterexampleFingerprint(pair.rhsGraphId);
+          getCounterexampleFingerprint(rhsGraphId);
       if (lhsFingerprint.signature && rhsFingerprint.signature &&
           *lhsFingerprint.signature != *rhsFingerprint.signature) {
-        pair.status = SemanticProofStatus::Refuted;
-        pair.reason =
-            (llvm::Twine("concrete semantic counterexample in model range [") +
+        outcome.kind = PairOutcomeKind::CounterexampleRefuted;
+        outcome.proof.status = SemanticProofStatus::Refuted;
+        outcome.proof.reason =
+            (llvm::Twine(
+                 "concrete semantic counterexample in model range [") +
              llvm::Twine(fingerprints.modelCount) + ", " +
              llvm::Twine(fingerprints.modelCount +
                          options.additionalCounterexampleModels) +
              ")")
                 .str();
-        evaluation.counterexampleRefuted = true;
-        return evaluation;
+        return outcome;
       }
     }
-
-    const uint64_t key = pairKey(pair.lhsGraphId, pair.rhsGraphId);
+    const uint64_t key = pairKey(lhsGraphId, rhsGraphId);
     auto cachedExact = exactProbeCache.find(key);
-    SemanticProofResult proof;
-    if (cachedExact != exactProbeCache.end())
-      proof = cachedExact->second;
-
-    auto cachedProbe = symbolicProbeCache.find(key);
-    if (cachedExact == exactProbeCache.end() &&
-        cachedProbe != symbolicProbeCache.end() &&
-        cachedProbe->second != SemanticProofStatus::Proved) {
-      pair.status = cachedProbe->second;
-      pair.reason = pair.status == SemanticProofStatus::Refuted
-                        ? "reused symbolic premerge refutation"
-                        : "reused symbolic premerge unknown result";
-      if (pair.status == SemanticProofStatus::Unknown) {
-        pair.sharedLhsSemanticKey = getStableDenotationKey(pair.lhsGraphId);
-        pair.sharedRhsSemanticKey = getStableDenotationKey(pair.rhsGraphId);
+    if (cachedExact != exactProbeCache.end()) {
+      outcome.kind = PairOutcomeKind::ExactCacheHit;
+      outcome.proof = cachedExact->second;
+      return outcome;
+    }
+    if (localSymbolicCache) {
+      auto cachedLocal = localSymbolicCache->find(key);
+      if (cachedLocal != localSymbolicCache->end() &&
+          cachedLocal->second != SemanticProofStatus::Proved) {
+        outcome.kind = PairOutcomeKind::SymbolicCacheHit;
+        outcome.proof.status = cachedLocal->second;
+        outcome.proof.reason =
+            outcome.proof.status == SemanticProofStatus::Refuted
+                ? "reused symbolic premerge refutation"
+                : "reused symbolic premerge unknown result";
+        return outcome;
       }
-      return evaluation;
     }
+    auto cachedProbe = symbolicProbeCache.find(key);
+    if (cachedProbe != symbolicProbeCache.end() &&
+        cachedProbe->second != SemanticProofStatus::Proved) {
+      outcome.kind = PairOutcomeKind::SymbolicCacheHit;
+      outcome.proof.status = cachedProbe->second;
+      outcome.proof.reason =
+          outcome.proof.status == SemanticProofStatus::Refuted
+              ? "reused symbolic premerge refutation"
+              : "reused symbolic premerge unknown result";
+      return outcome;
+    }
+    outcome.kind = PairOutcomeKind::FreshCompare;
+    outcome.proof = compareDenotations(
+        *fingerprints.denotations[lhsGraphId],
+        *fingerprints.denotations[rhsGraphId]);
+    return outcome;
+  };
 
-    if (cachedExact == exactProbeCache.end()) {
-      ++result.oracleComparisons;
-      proof = compareDenotations(
-          *fingerprints.denotations[pair.lhsGraphId],
-          *fingerprints.denotations[pair.rhsGraphId]);
+  // Serial bookkeeping for one pair outcome: status/certificate assembly,
+  // replay verification, and cache writes in exactly the order and under
+  // exactly the conditions the original inline evaluatePair used.
+  std::mutex symbolicProbeCacheMutex;
+  std::mutex mlirContextMutex;
+  auto finishPairEvaluation =
+      [&](unsigned lhsGraphId, unsigned rhsGraphId, const PairOutcome &outcome,
+          bool replaySerializedCertificate = true,
+          llvm::DenseMap<uint64_t, SemanticProofStatus> *localSymbolicCache =
+              nullptr,
+          uint64_t *localOracleComparisons = nullptr,
+          const SemanticEquivalenceOracle *certificateOracle = nullptr)
+      -> PairEvaluation {
+    PairEvaluation evaluation;
+    OfflineSemanticProofPair &pair = evaluation.pair;
+    pair.lhsGraphId = lhsGraphId;
+    pair.rhsGraphId = rhsGraphId;
+    switch (outcome.kind) {
+    case PairOutcomeKind::DenotationUnavailable:
+      pair.status = SemanticProofStatus::Unknown;
+      pair.reason = outcome.proof.reason;
+      probeLog('Q', 0, 0, lhsGraphId, rhsGraphId,
+               static_cast<int>(pair.status));
+      return evaluation;
+    case PairOutcomeKind::CounterexampleRefuted:
+      pair.status = SemanticProofStatus::Refuted;
+      pair.reason = outcome.proof.reason;
+      evaluation.counterexampleRefuted = true;
+      probeLog('Q', 0, 0, lhsGraphId, rhsGraphId,
+               static_cast<int>(pair.status));
+      return evaluation;
+    case PairOutcomeKind::SymbolicCacheHit:
+      pair.status = outcome.proof.status;
+      pair.reason = outcome.proof.reason;
+      if (pair.status == SemanticProofStatus::Unknown) {
+        pair.sharedLhsSemanticKey = getStableDenotationKey(lhsGraphId);
+        pair.sharedRhsSemanticKey = getStableDenotationKey(rhsGraphId);
+      }
+      probeLog('Q', 0, 0, lhsGraphId, rhsGraphId,
+               static_cast<int>(pair.status));
+      return evaluation;
+    case PairOutcomeKind::ExactCacheHit:
+    case PairOutcomeKind::FreshCompare:
+      break;
     }
+    const bool freshOutcome = outcome.kind == PairOutcomeKind::FreshCompare;
+    if (freshOutcome) {
+      if (localOracleComparisons)
+        ++(*localOracleComparisons);
+      else
+        ++result.oracleComparisons;
+    }
+    const SemanticProofResult &proof = outcome.proof;
     pair.status = proof.status;
     pair.reason = proof.reason;
     // Remember deterministic negative/unknown answers so multiplicity
     // accounting can reuse them. A proved exact-probe result already carries
     // its certificate and reaches the serialization/replay path below without
     // invoking the backend a second time.
-    if (pair.status != SemanticProofStatus::Proved)
-      symbolicProbeCache.try_emplace(
-          pairKey(pair.lhsGraphId, pair.rhsGraphId), pair.status);
+    if (pair.status != SemanticProofStatus::Proved) {
+      const uint64_t key = pairKey(pair.lhsGraphId, pair.rhsGraphId);
+      if (localSymbolicCache)
+        localSymbolicCache->insert_or_assign(key, pair.status);
+      else {
+        std::lock_guard<std::mutex> lock(symbolicProbeCacheMutex);
+        symbolicProbeCache.insert_or_assign(key, pair.status);
+      }
+    }
     if (pair.status == SemanticProofStatus::Proved && proof.proof) {
       pair.proofHash = proof.proof->getStableHash();
       pair.proofCertificate = proof.proof->toJSON();
       if (replaySerializedCertificate) {
         std::string decodeError;
-        MLIRContext &context = *graphs[pair.lhsGraphId].resultType.getContext();
-        std::optional<SemanticEquivalenceProof> decoded =
-            SemanticEquivalenceProof::fromJSON(pair.proofCertificate, context,
-                                               decodeError);
-        SemanticProofResult replay =
-            decoded ? oracle.replay(*decoded) : SemanticProofResult{};
+        std::optional<SemanticEquivalenceProof> decoded;
+        {
+          std::lock_guard<std::mutex> lock(mlirContextMutex);
+          MLIRContext &context =
+              *graphs[pair.lhsGraphId].resultType.getContext();
+          decoded = SemanticEquivalenceProof::fromJSON(pair.proofCertificate,
+                                                       context, decodeError);
+        }
+        const SemanticEquivalenceOracle &replayOracle =
+            certificateOracle ? *certificateOracle : oracle;
+        SemanticProofResult replay = decoded ? replayOracle.replay(*decoded)
+                                             : SemanticProofResult{};
         if (!replay.isProved() || !replay.proof ||
             replay.proof->getStableHash() != pair.proofHash) {
           pair.status = SemanticProofStatus::Unknown;
           pair.proofHash.clear();
           pair.proofCertificate.clear();
-          pair.reason =
-              decodeError.empty()
-                  ? "deserialized proof replay failed"
-                  : "proof certificate decode failed: " + decodeError;
+          if (!decodeError.empty())
+            pair.reason = "proof certificate decode failed: " + decodeError;
+          else if (!replay.isProved() || !replay.proof)
+            pair.reason = "deserialized proof replay failed: " + replay.reason;
+          else {
+            pair.reason = "deserialized proof replay hash mismatch";
+            if (FILE *replayDebug = fopen("/tmp/r2replay_debug.jsonl", "a")) {
+              std::string replayOrigJson = proof.proof->toJSON();
+              std::string replayDecodedJson = decoded->toJSON();
+              std::string replayedJson = replay.proof->toJSON();
+              fprintf(replayDebug,
+                      "{\"orig\":%s,\"decoded\":%s,\"replayed\":%s}\n",
+                      replayOrigJson.c_str(), replayDecodedJson.c_str(),
+                      replayedJson.c_str());
+              fclose(replayDebug);
+            }
+          }
         }
       }
     }
     if (pair.status == SemanticProofStatus::Unknown) {
       pair.sharedLhsSemanticKey = getStableDenotationKey(pair.lhsGraphId);
       pair.sharedRhsSemanticKey = getStableDenotationKey(pair.rhsGraphId);
-      if (cachedExact == exactProbeCache.end())
+      if (freshOutcome)
         rememberPendingProof(pair.lhsGraphId, pair.rhsGraphId, pair.reason);
-    } else if (cachedExact == exactProbeCache.end()) {
-      rememberResolvedProof(pair.lhsGraphId, pair.rhsGraphId, proof);
+    } else if (freshOutcome) {
+      rememberResolvedProof(pair.lhsGraphId, pair.rhsGraphId, proof, &pair);
     }
+    probeLog('Q', 0, 0, pair.lhsGraphId, pair.rhsGraphId,
+             static_cast<int>(pair.status));
     return evaluation;
+  };
+
+  auto evaluatePair =
+      [&](unsigned lhsGraphId, unsigned rhsGraphId,
+          bool replaySerializedCertificate = true,
+          llvm::DenseMap<uint64_t, SemanticProofStatus> *localSymbolicCache =
+              nullptr,
+          uint64_t *localOracleComparisons = nullptr) -> PairEvaluation {
+    return finishPairEvaluation(
+        lhsGraphId, rhsGraphId,
+        computePairOutcome(lhsGraphId, rhsGraphId, localSymbolicCache),
+        replaySerializedCertificate, localSymbolicCache,
+        localOracleComparisons);
+  };
+
+  auto retryUnknownPair =
+      [&](PairEvaluation evaluation,
+          llvm::DenseMap<uint64_t, SemanticProofStatus> *localSymbolicCache,
+          uint64_t *localOracleComparisons) -> PairEvaluation {
+    const auto *retryOracle = options.residualProofOracle;
+    if (!retryOracle || evaluation.pair.status != SemanticProofStatus::Unknown)
+      return evaluation;
+    const unsigned lhs = evaluation.pair.lhsGraphId;
+    const unsigned rhs = evaluation.pair.rhsGraphId;
+    if (lhs >= fingerprints.denotations.size() ||
+        rhs >= fingerprints.denotations.size() ||
+        !fingerprints.denotations[lhs] || !fingerprints.denotations[rhs])
+      return evaluation;
+
+    PairOutcome retry;
+    auto exact = exactProbeCache.find(pairKey(lhs, rhs));
+    if (exact != exactProbeCache.end() && exact->second.isProved()) {
+      retry.kind = PairOutcomeKind::ExactCacheHit;
+      retry.proof = exact->second;
+    } else {
+      const TensorDenotation &lhsDenotation = *fingerprints.denotations[lhs];
+      const TensorDenotation &rhsDenotation = *fingerprints.denotations[rhs];
+      retry.proof = fingerprints.denotationsNormalized
+                        ? retryOracle->compareNormalized(lhsDenotation,
+                                                         rhsDenotation)
+                        : retryOracle->compare(lhsDenotation, rhsDenotation);
+    }
+    return finishPairEvaluation(lhs, rhs, retry,
+                                /*replaySerializedCertificate=*/true,
+                                localSymbolicCache, localOracleComparisons,
+                                retryOracle);
   };
 
   // Production output keeps a replayable proof forest and omits individual
@@ -830,8 +1072,8 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
         if (!exactRepresentatives.empty()) {
           CachedCounterexampleFingerprint &cached =
               counterexampleFingerprints[exactRepresentatives.front()];
-          cached.computed = true;
           cached.signature = bucket.fingerprint + ":only";
+          cached.computed = true;
         }
         continue;
       }
@@ -938,8 +1180,8 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
              premergedMembers.find(representatives.front())->second) {
           CachedCounterexampleFingerprint &cached =
               counterexampleFingerprints[graphId];
-          cached.computed = true;
           cached.signature = work.fingerprint + ":symbolic-only";
+          cached.computed = true;
         }
         continue;
       }
@@ -968,15 +1210,15 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
         if (members == premergedMembers.end()) {
           CachedCounterexampleFingerprint &cached =
               counterexampleFingerprints[graphId];
-          cached.computed = true;
           cached.signature = completed.signature;
+          cached.computed = true;
           continue;
         }
         for (unsigned member : members->second) {
           CachedCounterexampleFingerprint &cached =
               counterexampleFingerprints[member];
-          cached.computed = true;
           cached.signature = completed.signature;
+          cached.computed = true;
         }
       }
     };
@@ -1037,14 +1279,14 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
             if (members == premergedMembers.end()) {
               CachedCounterexampleFingerprint &cached =
                   counterexampleFingerprints[graphId];
-              cached.computed = true;
               cached.reason = evaluation.reason;
+              cached.computed = true;
             } else {
               for (unsigned member : members->second) {
                 CachedCounterexampleFingerprint &cached =
                     counterexampleFingerprints[member];
-                cached.computed = true;
                 cached.reason = evaluation.reason;
+                cached.computed = true;
               }
             }
             continue;
@@ -1081,6 +1323,10 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
         unsigned bucketIndex = 0;
         unsigned graphId = 0;
         unsigned pivotGraphId = 0;
+        // Key-level consolidation: every graph id sharing the representative's
+        // stable denotation key in this bucket round. Empty when consolidation
+        // is disabled, in which case graphId is the sole member.
+        SmallVector<unsigned, 1> members;
       };
       std::vector<SmallVector<unsigned, 0>> remaining(active.size());
       for (auto [bucketIndex, collision] : llvm::enumerate(active))
@@ -1089,16 +1335,356 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
 
       constexpr unsigned kExactProbeClassLimit = 8;
       constexpr unsigned kExactProbeBatchSize = 8192;
+      if (options.pipelinedExactProbe) {
+        // Per-bucket round pipelines (G11). Each bucket advances its own
+        // exact-probe rounds independently: probes are dispatched to a
+        // persistent worker pool and completions are applied as they arrive,
+        // so a thin tail of hard z3 queries no longer serializes the worker
+        // fleet once buckets shrink. Determinism: surviving members are
+        // rebuilt in the original remaining order at every round advance, and
+        // probe answers are pure functions of (lhs, rhs), so the proof
+        // relation and emitted certificates match the barrier schedule; only
+        // the completion order of the bookkeeping differs.
+        struct BucketPipeline {
+          SmallVector<unsigned, 0> remaining;
+          SmallVector<ExactProbe, 0> roundProbes;
+          // G11: snapshot of `remaining` when the round was generated, used to
+          // rebuild `remaining` in the original order regardless of probe
+          // completion order.
+          SmallVector<unsigned, 0> roundMembers;
+          // G11: members that survived this round, in completion order. The
+          // rebuild above restores the canonical order.
+          SmallVector<unsigned, 0> roundSurvivors;
+          size_t consumed = 0;
+          // G11: probes of this round dispatched to the pool and not yet
+          // applied. Cache hits complete synchronously and never count.
+          uint64_t outstanding = 0;
+          bool roundDispatched = false;
+          bool finished = false;
+          unsigned round = 0;
+        };
+        std::vector<BucketPipeline> pipelines(active.size());
+        auto generateRound = [&](BucketPipeline &pipe, unsigned bucketIndex) {
+          pipe.roundProbes.clear();
+          pipe.consumed = 0;
+          pipe.roundSurvivors.clear();
+          pipe.roundMembers.clear();
+          pipe.roundDispatched = false;
+          pipe.outstanding = 0;
+          if (pipe.remaining.size() < 2 ||
+              pipe.round >= kExactProbeClassLimit)
+            return;
+          pipe.roundMembers.append(pipe.remaining.begin(),
+                                   pipe.remaining.end());
+          const unsigned pivot = pipe.remaining.front();
+          llvm::StringMap<unsigned> keySlots;
+          for (unsigned index = 1; index < pipe.remaining.size(); ++index) {
+            const unsigned member = pipe.remaining[index];
+            if (options.keyLevelProofMemo) {
+              StringRef memberKey = *getStableDenotationKey(member);
+              auto found = keySlots.find(memberKey);
+              if (found != keySlots.end()) {
+                pipe.roundProbes[found->second].members.push_back(member);
+                continue;
+              }
+            }
+            pipe.roundProbes.push_back(
+                {bucketIndex, member, pivot, {}});
+            if (options.keyLevelProofMemo) {
+              pipe.roundProbes.back().members.push_back(member);
+              keySlots[*getStableDenotationKey(member)] =
+                  pipe.roundProbes.size() - 1;
+            }
+          }
+          if (options.keyLevelProofMemo) {
+            result.keyConsolidationRawSlots +=
+                pipe.remaining.size() - 1;
+            result.keyConsolidationSlots += pipe.roundProbes.size();
+          }
+        };
+        for (unsigned bucketIndex = 0; bucketIndex < active.size();
+             ++bucketIndex) {
+          pipelines[bucketIndex].remaining.append(
+              active[bucketIndex].representatives.begin(),
+              active[bucketIndex].representatives.end());
+          generateRound(pipelines[bucketIndex], bucketIndex);
+        }
+        // G11: persistent worker pool with completion-queue bookkeeping.
+        // Probes are dispatched bucket-by-bucket and every completion is
+        // applied as soon as it arrives, so one slow z3 probe no longer
+        // stalls the bookkeeping of finished probes, the next bucket round,
+        // or the checkpoint cadence (the previous implementation spawned a
+        // fresh thread pool per batch and joined it before any bookkeeping).
+        // Per-bucket rounds still advance only when the full round is
+        // accounted, and surviving members are rebuilt in the original
+        // remaining order, so the proof relation and emitted certificates
+        // are unchanged; only the completion order of the bookkeeping
+        // differs from the barrier schedule. Cache lookups run on the
+        // dispatching thread, so workers execute only the pure oracle call
+        // and touch no mutable shared state.
+        struct ProbeCompletion {
+          ExactProbe probe;
+          SemanticProofResult outcome;
+          uint8_t cacheHit = 0;
+        };
+        uint64_t outstanding = 0;
+        std::mutex poolMutex;
+        std::condition_variable poolCv;
+        std::deque<ExactProbe> taskQueue;
+        std::deque<ProbeCompletion> completionQueue;
+        bool poolShutdown = false;
+        const unsigned poolWidth =
+            std::max(1u, std::min(result.counterexampleJobs, 1024u));
+        std::vector<std::thread> pool;
+        pool.reserve(poolWidth);
+        for (unsigned worker = 0; worker < poolWidth; ++worker) {
+          pool.emplace_back([&] {
+            for (;;) {
+              ExactProbe task;
+              {
+                std::unique_lock<std::mutex> lock(poolMutex);
+                poolCv.wait(lock, [&] {
+                  return poolShutdown || !taskQueue.empty();
+                });
+                if (poolShutdown)
+                  return;
+                if (taskQueue.empty())
+                  continue; // another worker took the task; wait again
+                task = std::move(taskQueue.front());
+                taskQueue.pop_front();
+              }
+              ProbeCompletion completion;
+              completion.probe = std::move(task);
+              completion.outcome = compareDenotations(
+                  *fingerprints.denotations[completion.probe.graphId],
+                  *fingerprints.denotations[completion.probe.pivotGraphId]);
+              {
+                std::lock_guard<std::mutex> lock(poolMutex);
+                completionQueue.push_back(std::move(completion));
+              }
+              poolCv.notify_all();
+            }
+          });
+        }
+        auto applyCompletion = [&](ProbeCompletion &completion) {
+          const ExactProbe &probe = completion.probe;
+          SemanticProofResult &outcome = completion.outcome;
+          if (completion.cacheHit == 0) {
+            ++result.oracleComparisons;
+            // Pair with the ++outstanding in submitProbe: without this
+            // decrement the pipeline exit condition
+            // (allFinished && outstanding == 0) can never be reached on a
+            // fresh (cache-cold) run and the proof stage wedges forever.
+            --outstanding;
+            --pipelines[probe.bucketIndex].outstanding;
+          }
+          ++result.exactPostRefinementComparisons;
+          SmallVector<unsigned, 1> members;
+          if (probe.members.empty())
+            members.push_back(probe.graphId);
+          else
+            members.append(probe.members.begin(), probe.members.end());
+          result.keyConsolidationExpanded += members.size();
+          for (unsigned member : members) {
+            const uint64_t key = pairKey(member, probe.pivotGraphId);
+            probeLog('P', probe.bucketIndex,
+                     pipelines[probe.bucketIndex].round, probe.pivotGraphId,
+                     member, static_cast<int>(outcome.status));
+            const bool cachedResolved =
+                resolvedProofCacheKeys.contains(key);
+            if (cachedResolved)
+              ++result.resolvedProofCacheHits;
+            else {
+              rememberResolvedProof(member, probe.pivotGraphId, outcome);
+              if (outcome.status == SemanticProofStatus::Unknown)
+                rememberPendingProof(member, probe.pivotGraphId,
+                                     outcome.reason);
+            }
+            if (outcome.status == SemanticProofStatus::Proved &&
+                outcome.proof) {
+              if (!cachedResolved)
+                exactProbeCache.try_emplace(key, outcome);
+              ++result.exactPostRefinementProved;
+              continue;
+            }
+            if (!cachedResolved)
+              symbolicProbeCache.try_emplace(key, outcome.status);
+            pipelines[probe.bucketIndex].roundSurvivors.push_back(member);
+          }
+        };
+        auto submitProbe = [&](ExactProbe probe) {
+          // Cache hits complete synchronously on the dispatching thread and
+          // never occupy a worker or count as outstanding.
+          const uint64_t key = pairKey(probe.graphId, probe.pivotGraphId);
+          ProbeCompletion completion;
+          completion.probe = std::move(probe);
+          if (auto cachedExact = exactProbeCache.find(key);
+              cachedExact != exactProbeCache.end()) {
+            completion.outcome = cachedExact->second;
+            completion.cacheHit =
+                loadedResolvedProofCacheKeys.contains(key) ? 1 : 2;
+            applyCompletion(completion);
+            return;
+          }
+          auto cachedStatus = symbolicProbeCache.find(key);
+          if (cachedStatus != symbolicProbeCache.end() &&
+              cachedStatus->second == SemanticProofStatus::Refuted) {
+            completion.outcome.status = SemanticProofStatus::Refuted;
+            completion.outcome.reason = "reused cached exact refutation";
+            completion.cacheHit =
+                loadedResolvedProofCacheKeys.contains(key) ? 1 : 2;
+            applyCompletion(completion);
+            return;
+          }
+          ++outstanding;
+          ++pipelines[completion.probe.bucketIndex].outstanding;
+          {
+            std::lock_guard<std::mutex> lock(poolMutex);
+            taskQueue.push_back(std::move(completion.probe));
+          }
+          poolCv.notify_one();
+        };
+        auto advanceRound = [&](unsigned bucketIndex) {
+          BucketPipeline &pipe = pipelines[bucketIndex];
+          llvm::DenseSet<unsigned> survived;
+          for (unsigned member : pipe.roundSurvivors)
+            survived.insert(member);
+          pipe.remaining.clear();
+          for (size_t index = 1; index < pipe.roundMembers.size(); ++index)
+            if (survived.count(pipe.roundMembers[index]))
+              pipe.remaining.push_back(pipe.roundMembers[index]);
+          pipe.roundSurvivors.clear();
+          ++pipe.round;
+          generateRound(pipe, bucketIndex);
+          if (pipe.roundProbes.empty())
+            pipe.finished = true;
+        };
+        const auto pipelineStart = std::chrono::steady_clock::now();
+        auto lastProgressReport = pipelineStart;
+        while (true) {
+          for (unsigned bucketIndex = 0; bucketIndex < pipelines.size();
+               ++bucketIndex) {
+            BucketPipeline &pipe = pipelines[bucketIndex];
+            if (pipe.finished)
+              continue;
+            if (pipe.roundDispatched) {
+              if (pipe.outstanding == 0)
+                advanceRound(bucketIndex);
+              continue;
+            }
+            while (pipe.consumed < pipe.roundProbes.size())
+              submitProbe(pipe.roundProbes[pipe.consumed++]);
+            pipe.roundDispatched = true;
+            if (pipe.roundProbes.empty()) {
+              // No probes were generated for this bucket (fewer than two
+              // members, or the round cap was already reached): the bucket
+              // ends here and its remaining members stay untouched, matching
+              // the barrier schedule.
+              pipe.finished = true;
+              continue;
+            }
+            if (pipe.outstanding == 0)
+              advanceRound(bucketIndex);
+          }
+          bool allFinished = true;
+          for (const BucketPipeline &pipe : pipelines)
+            if (!pipe.finished) {
+              allFinished = false;
+              break;
+            }
+          if (allFinished && outstanding == 0)
+            break;
+          // Drain every completion currently available.
+          for (;;) {
+            std::deque<ProbeCompletion> local;
+            {
+              std::lock_guard<std::mutex> lock(poolMutex);
+              local.swap(completionQueue);
+            }
+            if (local.empty())
+              break;
+            for (ProbeCompletion &completion : local)
+              applyCompletion(completion);
+          }
+          if (options.shouldStop && options.shouldStop()) {
+            {
+              std::lock_guard<std::mutex> lock(poolMutex);
+              poolShutdown = true;
+            }
+            poolCv.notify_all();
+            for (std::thread &worker : pool)
+              worker.join();
+            result.interrupted = true;
+            return result;
+          }
+          if (outstanding != 0) {
+            std::unique_lock<std::mutex> lock(poolMutex);
+            poolCv.wait_for(lock, std::chrono::seconds(30), [&] {
+              return !completionQueue.empty();
+            });
+          }
+          // G7: unbuffered progress line so long proof stages expose their
+          // live state (llvm::errs() is unbuffered and survives redirects).
+          const auto now = std::chrono::steady_clock::now();
+          if (now - lastProgressReport >= std::chrono::seconds(30)) {
+            lastProgressReport = now;
+            unsigned activeBuckets = 0;
+            for (const BucketPipeline &pipe : pipelines)
+              if (!pipe.finished)
+                ++activeBuckets;
+            llvm::errs() << "[ags-prove] elapsed_s="
+                         << std::chrono::duration_cast<std::chrono::seconds>(
+                                now - pipelineStart)
+                                .count()
+                         << " resolved_pairs="
+                         << resolvedProofCacheKeys.size()
+                         << " outstanding_probes=" << outstanding
+                         << " active_buckets=" << activeBuckets << "\n";
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lock(poolMutex);
+          poolShutdown = true;
+        }
+        poolCv.notify_all();
+        for (std::thread &worker : pool)
+          worker.join();
+      } else {
       for (unsigned round = 0; round < kExactProbeClassLimit; ++round) {
         SmallVector<ExactProbe, 0> probes;
+        const size_t probesBeforeRound = probes.size();
+        uint64_t rawSlotsThisRound = 0;
         for (auto [bucketIndex, representatives] :
              llvm::enumerate(remaining)) {
           if (representatives.empty())
             continue;
           const unsigned pivot = representatives.front();
-          for (unsigned index = 1; index < representatives.size(); ++index)
-            probes.push_back({static_cast<unsigned>(bucketIndex),
-                              representatives[index], pivot});
+          llvm::StringMap<unsigned> keySlots;
+          for (unsigned index = 1; index < representatives.size();
+               ++index) {
+            const unsigned member = representatives[index];
+            ++rawSlotsThisRound;
+            if (options.keyLevelProofMemo) {
+              StringRef memberKey = *getStableDenotationKey(member);
+              auto found = keySlots.find(memberKey);
+              if (found != keySlots.end()) {
+                probes[found->second].members.push_back(member);
+                continue;
+              }
+            }
+            probes.push_back({static_cast<unsigned>(bucketIndex), member,
+                              pivot, {}});
+            if (options.keyLevelProofMemo) {
+              probes.back().members.push_back(member);
+              keySlots[*getStableDenotationKey(member)] =
+                  probes.size() - 1;
+            }
+          }
+        }
+        if (options.keyLevelProofMemo) {
+          result.keyConsolidationRawSlots += rawSlotsThisRound;
+          result.keyConsolidationSlots +=
+              probes.size() - probesBeforeRound;
         }
         if (probes.empty())
           break;
@@ -1149,27 +1735,38 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
           for (unsigned localIndex = 0; localIndex < count; ++localIndex) {
             const ExactProbe &probe = probes[begin + localIndex];
             SemanticProofResult &outcome = outcomes[localIndex];
-            const uint64_t key = pairKey(probe.graphId, probe.pivotGraphId);
-            if (cacheHits[localIndex] == 1)
-              ++result.resolvedProofCacheHits;
-            if (cacheHits[localIndex] == 0)
-              rememberResolvedProof(probe.graphId, probe.pivotGraphId,
-                                    outcome);
-            if (cacheHits[localIndex] == 0 &&
-                outcome.status == SemanticProofStatus::Unknown)
-              rememberPendingProof(probe.graphId, probe.pivotGraphId,
-                                   outcome.reason);
-            if (outcome.status == SemanticProofStatus::Proved &&
-                outcome.proof) {
-              if (cacheHits[localIndex] == 0)
-                exactProbeCache.try_emplace(key, std::move(outcome));
-              ++result.exactPostRefinementProved;
-              continue;
+            SmallVector<unsigned, 1> members;
+            if (probe.members.empty())
+              members.push_back(probe.graphId);
+            else
+              members.append(probe.members.begin(), probe.members.end());
+            result.keyConsolidationExpanded += members.size();
+            for (unsigned member : members) {
+              const uint64_t key = pairKey(member, probe.pivotGraphId);
+              probeLog('P', probe.bucketIndex, round, probe.pivotGraphId,
+                       member, static_cast<int>(outcome.status));
+              const bool cachedResolved =
+                  resolvedProofCacheKeys.contains(key);
+              if (cachedResolved)
+                ++result.resolvedProofCacheHits;
+              else {
+                rememberResolvedProof(member, probe.pivotGraphId,
+                                      outcome);
+                if (outcome.status == SemanticProofStatus::Unknown)
+                  rememberPendingProof(member, probe.pivotGraphId,
+                                       outcome.reason);
+              }
+              if (outcome.status == SemanticProofStatus::Proved &&
+                  outcome.proof) {
+                if (!cachedResolved)
+                  exactProbeCache.try_emplace(key, outcome);
+                ++result.exactPostRefinementProved;
+                continue;
+              }
+              if (!cachedResolved)
+                symbolicProbeCache.try_emplace(key, outcome.status);
+              survivors[probe.bucketIndex].push_back(member);
             }
-            if (cacheHits[localIndex] == 0 &&
-                outcome.status != SemanticProofStatus::Proved)
-              symbolicProbeCache.try_emplace(key, outcome.status);
-            survivors[probe.bucketIndex].push_back(probe.graphId);
           }
 
           if (options.shouldStop && options.shouldStop()) {
@@ -1178,6 +1775,7 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
           }
         }
         remaining = std::move(survivors);
+      }
       }
     }
 
@@ -1190,10 +1788,61 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
   if (canUseSemanticQuotient) {
     result.usedSemanticQuotient = true;
     result.candidatePairs = fingerprints.proofCandidatePairsAfter;
-    for (const OfflineSemanticFingerprintBucket &bucket :
-         fingerprints.buckets) {
-      if (bucket.graphIds.size() < 2)
-        continue;
+    // G7b: unbuffered progress lines for the quotient phase.
+    const auto quotientStart = std::chrono::steady_clock::now();
+    std::mutex quotientReportMutex;
+    auto lastQuotientReport = quotientStart;
+    std::atomic<uint64_t> quotientTested{0};
+    std::atomic<uint64_t> quotientProved{0};
+    std::atomic<uint64_t> quotientUnknown{0};
+    std::atomic<uint64_t> quotientRefuted{0};
+    constexpr unsigned kQuotientBatchSize = 8192;
+    auto reportQuotientProgress =
+        [&](const char *phase, unsigned bucketIndex, unsigned groupIndex,
+            unsigned groupCount, unsigned closureRoots) {
+          const auto now = std::chrono::steady_clock::now();
+          std::unique_lock<std::mutex> lock(quotientReportMutex,
+                                            std::try_to_lock);
+          if (!lock || now - lastQuotientReport < std::chrono::seconds(30))
+            return;
+          lastQuotientReport = now;
+          llvm::errs() << "[ags-quotient] phase=" << phase
+                       << " bucket=" << bucketIndex << "/"
+                       << fingerprints.buckets.size() << " group="
+                       << groupIndex << "/" << groupCount
+                       << " closure_roots=" << closureRoots
+                       << " tested=" << quotientTested.load(std::memory_order_relaxed)
+                       << " proved=" << quotientProved.load(std::memory_order_relaxed)
+                       << " unknown=" << quotientUnknown.load(std::memory_order_relaxed)
+                       << " refuted=" << quotientRefuted.load(std::memory_order_relaxed)
+                       << " cache_hits=" << result.resolvedProofCacheHits
+                       << " elapsed_s="
+                       << std::chrono::duration_cast<std::chrono::seconds>(
+                              now - quotientStart)
+                              .count()
+                       << "\n";
+        };
+
+    struct BucketQuotientResult {
+      std::vector<OfflineSemanticProofPair> pairs;
+      uint64_t semanticQuotientGroups = 0;
+      uint64_t semanticQuotientClasses = 0;
+      uint64_t provedPairs = 0;
+      uint64_t transitivelyProvedPairs = 0;
+      uint64_t unknownPairs = 0;
+      uint64_t refutedPairs = 0;
+      uint64_t counterexampleRefutedPairs = 0;
+      uint64_t oracleComparisons = 0;
+      bool interrupted = false;
+    };
+
+    const bool useParallelClosure = options.parallelSemanticClosure &&
+                                    !options.parallelSemanticQuotient;
+
+    auto processBucket = [&](unsigned quotientBucketIndex,
+                             const OfflineSemanticFingerprintBucket &bucket,
+                             BucketQuotientResult &bucketRes) {
+      llvm::DenseMap<uint64_t, SemanticProofStatus> localSymbolicCache;
 
       struct SemanticGroup {
         unsigned stableGroupId = std::numeric_limits<unsigned>::max();
@@ -1245,7 +1894,13 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
           return lhs.stableGroupId < rhs.stableGroupId;
         return lhs.key < rhs.key;
       });
-      result.semanticQuotientGroups += groups.size();
+      // (c) The in-group representative is graphIds.front(); canonicalize
+      // the member order so it is always the smallest graph id, whatever
+      // order the upstream buckets happened to carry.
+      if (options.canonicalQuotientMerge)
+        for (SemanticGroup &group : groups)
+          llvm::sort(group.graphIds);
+      bucketRes.semanticQuotientGroups += groups.size();
 
       std::vector<unsigned> parent(groups.size());
       for (unsigned index = 0; index < parent.size(); ++index)
@@ -1260,6 +1915,23 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
           id = next;
         }
         return root;
+      };
+      // (c) Union-find merge. Legacy schedule: the caller's lhs keeps the
+      // root, matching both the incremental pass (the new group wins) and
+      // the closure pass (the earlier-visited root wins), byte-identically.
+      // With canonicalQuotientMerge the root is always the smaller group
+      // index (union-by-min), so the class representative
+      // groups[root].graphIds.front() is a pure function of class
+      // membership and never of merge order or worker completion timing.
+      auto unite = [&](unsigned lhs, unsigned rhs) {
+        unsigned lhsRoot = findRoot(lhs);
+        unsigned rhsRoot = findRoot(rhs);
+        if (lhsRoot == rhsRoot)
+          return false;
+        if (options.canonicalQuotientMerge && lhsRoot > rhsRoot)
+          std::swap(lhsRoot, rhsRoot);
+        parent[rhsRoot] = lhsRoot;
+        return true;
       };
 
       // A concrete signature mismatch is already a replayable counterexample
@@ -1280,7 +1952,7 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
       llvm::StringMap<SmallVector<unsigned, 8>> priorGroupsBySignature;
       SmallVector<unsigned, 8> priorGroupsWithoutSignature;
 
-      const uint64_t provedBeforeBucket = result.provedPairs;
+      const uint64_t provedBeforeBucket = bucketRes.provedPairs;
       for (unsigned groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
         SemanticGroup &group = groups[groupIndex];
         const unsigned representative = group.graphIds.front();
@@ -1289,8 +1961,10 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
         // certificate edge from its representative to every member so the
         // persistent e-class store can replay the complete spanning forest.
         if (group.graphIds.size() > 1) {
-          if (shouldStop())
-            return result;
+          if (shouldStop()) {
+            bucketRes.interrupted = true;
+            return;
+          }
           // Fingerprinting formed this group only after an exact structural
           // comparison of normalized denotations. The oracle still constructs
           // the replayable certificate, but parsing and replaying that same
@@ -1298,7 +1972,8 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
           // cross-group equalities retain the full serialization replay below.
           PairEvaluation evidence = evaluatePair(
               representative, group.graphIds[1],
-              /*replaySerializedCertificate=*/false);
+              /*replaySerializedCertificate=*/false, &localSymbolicCache,
+              &bucketRes.oracleComparisons);
           if (evidence.pair.status != SemanticProofStatus::Proved) {
             // Equal normalized keys must be reflexively provable. Fail closed
             // if proof construction or replay ever violates that invariant.
@@ -1307,16 +1982,18 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
               evidence.pair.reason =
                   "equal normalized denotations were not provably equal";
             retainGraphKeys(evidence.pair);
-            result.pairs.push_back(std::move(evidence.pair));
-            ++result.unknownPairs;
-            return result;
+            bucketRes.pairs.push_back(std::move(evidence.pair));
+            ++bucketRes.unknownPairs;
+            return;
           }
           auto sharedCertificate = std::make_shared<const std::string>(
               std::move(evidence.pair.proofCertificate));
           for (unsigned memberIndex = 1; memberIndex < group.graphIds.size();
                ++memberIndex) {
-            if (shouldStop())
-              return result;
+            if (shouldStop()) {
+              bucketRes.interrupted = true;
+              return;
+            }
             OfflineSemanticProofPair pair;
             pair.lhsGraphId = representative;
             pair.rhsGraphId = group.graphIds[memberIndex];
@@ -1325,8 +2002,8 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
             pair.sharedProofCertificate = sharedCertificate;
             pair.reason = evidence.pair.reason;
             retainGraphKeys(pair);
-            result.pairs.push_back(std::move(pair));
-            ++result.provedPairs;
+            bucketRes.pairs.push_back(std::move(pair));
+            ++bucketRes.provedPairs;
           }
         }
 
@@ -1348,25 +2025,138 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
             previousCandidates.push_back(previous);
         }
         llvm::DenseSet<unsigned> comparedRoots;
-        for (unsigned previous : previousCandidates) {
-          unsigned previousRoot = findRoot(previous);
-          unsigned currentRoot = findRoot(groupIndex);
-          if (previousRoot == currentRoot ||
-              !comparedRoots.insert(previousRoot).second)
-            continue;
-          if (shouldStop())
-            return result;
-          PairEvaluation evaluation = evaluatePair(
-              representative, groups[previousRoot].graphIds.front());
-          if (evaluation.pair.status != SemanticProofStatus::Proved)
-            continue;
-          retainGraphKeys(evaluation.pair);
-          result.pairs.push_back(std::move(evaluation.pair));
-          ++result.provedPairs;
-          currentRoot = findRoot(groupIndex);
-          previousRoot = findRoot(previousRoot);
-          if (currentRoot != previousRoot)
-            parent[previousRoot] = currentRoot;
+        if (!useParallelClosure) {
+          for (unsigned previous : previousCandidates) {
+            unsigned previousRoot = findRoot(previous);
+            unsigned currentRoot = findRoot(groupIndex);
+            if (previousRoot == currentRoot ||
+                !comparedRoots.insert(previousRoot).second)
+              continue;
+            if (shouldStop()) {
+              bucketRes.interrupted = true;
+              return;
+            }
+            quotientTested.fetch_add(1, std::memory_order_relaxed);
+            reportQuotientProgress("incremental", quotientBucketIndex,
+                                   groupIndex, groups.size(), 0);
+            PairEvaluation evaluation = evaluatePair(
+                representative, groups[previousRoot].graphIds.front(),
+                /*replaySerializedCertificate=*/true, &localSymbolicCache,
+                &bucketRes.oracleComparisons);
+            if (evaluation.pair.status == SemanticProofStatus::Proved) {
+              quotientProved.fetch_add(1, std::memory_order_relaxed);
+            } else if (evaluation.pair.status ==
+                       SemanticProofStatus::Unknown) {
+              quotientUnknown.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              quotientRefuted.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (evaluation.pair.status != SemanticProofStatus::Proved)
+              continue;
+            retainGraphKeys(evaluation.pair);
+            bucketRes.pairs.push_back(std::move(evaluation.pair));
+            ++bucketRes.provedPairs;
+            // (c) canonical merge: legacy keeps the new group as the class
+            // root; canonicalQuotientMerge pins the root to the smallest
+            // group index so the class representative never depends on
+            // merge order.
+            unite(groupIndex, previousRoot);
+          }
+        } else {
+          // G12: evaluate the group's candidate comparisons in bounded
+          // parallel chunks, then replay the serial decision procedure
+          // against the precomputed outcomes. Roots merge but never split
+          // during the replay, so every visited candidate was snapshotted
+          // unless its representative changed through a mid-chunk merge;
+          // those fall back to the serial oracle path and stay
+          // byte-identical to the serial schedule.
+          if (options.additionalCounterexampleModels != 0) {
+            getCounterexampleFingerprint(representative);
+            for (unsigned previous : previousCandidates)
+              getCounterexampleFingerprint(
+                  groups[findRoot(previous)].graphIds.front());
+          }
+          for (unsigned chunkBegin = 0;
+               chunkBegin < previousCandidates.size();
+               chunkBegin += kQuotientBatchSize) {
+            const unsigned chunkEnd =
+                std::min<unsigned>(previousCandidates.size(),
+                                   chunkBegin + kQuotientBatchSize);
+            llvm::DenseSet<unsigned> chunkRoots;
+            SmallVector<unsigned, 16> chunkCandidates;
+            SmallVector<unsigned, 16> chunkReps;
+            for (unsigned index = chunkBegin; index < chunkEnd; ++index) {
+              const unsigned previousRoot =
+                  findRoot(previousCandidates[index]);
+              const unsigned currentRoot = findRoot(groupIndex);
+              if (previousRoot == currentRoot ||
+                  !chunkRoots.insert(previousRoot).second)
+                continue;
+              chunkCandidates.push_back(previousCandidates[index]);
+              chunkReps.push_back(groups[previousRoot].graphIds.front());
+            }
+            if (chunkReps.empty())
+              continue;
+            std::vector<PairOutcome> chunkOutcomes(chunkReps.size());
+            parallelForWork(
+                chunkReps.size(), result.counterexampleJobs,
+                [&](unsigned index) {
+                  chunkOutcomes[index] = computePairOutcome(
+                      representative, chunkReps[index], &localSymbolicCache);
+                });
+            if (shouldStop()) {
+              bucketRes.interrupted = true;
+              return;
+            }
+            llvm::DenseMap<uint64_t, PairOutcome> chunkMap;
+            for (unsigned index = 0; index < chunkReps.size(); ++index)
+              chunkMap.try_emplace(pairKey(representative, chunkReps[index]),
+                                   std::move(chunkOutcomes[index]));
+            for (unsigned previous : chunkCandidates) {
+              unsigned previousRoot = findRoot(previous);
+              unsigned currentRoot = findRoot(groupIndex);
+              if (previousRoot == currentRoot ||
+                  !comparedRoots.insert(previousRoot).second)
+                continue;
+              if (shouldStop()) {
+                bucketRes.interrupted = true;
+                return;
+              }
+              const unsigned previousRepresentative =
+                  groups[previousRoot].graphIds.front();
+              PairEvaluation evaluation;
+              auto foundOutcome = chunkMap.find(
+                  pairKey(representative, previousRepresentative));
+              if (foundOutcome != chunkMap.end()) {
+                evaluation = finishPairEvaluation(
+                    representative, previousRepresentative,
+                    foundOutcome->second, /*replaySerializedCertificate=*/true,
+                    &localSymbolicCache, &bucketRes.oracleComparisons);
+              } else {
+                quotientTested.fetch_add(1, std::memory_order_relaxed);
+                evaluation = evaluatePair(
+                    representative, previousRepresentative,
+                    /*replaySerializedCertificate=*/true, &localSymbolicCache,
+                    &bucketRes.oracleComparisons);
+              }
+              if (evaluation.pair.status == SemanticProofStatus::Proved) {
+                quotientProved.fetch_add(1, std::memory_order_relaxed);
+              } else if (evaluation.pair.status ==
+                         SemanticProofStatus::Unknown) {
+                quotientUnknown.fetch_add(1, std::memory_order_relaxed);
+              } else {
+                quotientRefuted.fetch_add(1, std::memory_order_relaxed);
+              }
+              if (evaluation.pair.status != SemanticProofStatus::Proved)
+                continue;
+              retainGraphKeys(evaluation.pair);
+              bucketRes.pairs.push_back(std::move(evaluation.pair));
+              ++bucketRes.provedPairs;
+              unite(groupIndex, previousRoot);
+            }
+            reportQuotientProgress("incremental", quotientBucketIndex,
+                                   groupIndex, groups.size(), 0);
+          }
         }
         if (groupCounterexampleSignatures[groupIndex])
           priorGroupsBySignature[*groupCounterexampleSignatures[groupIndex]]
@@ -1385,6 +2175,17 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
       // shared (or unavailable) signature still go through the exact oracle.
       constexpr unsigned kMaximumTransientClosureRetries = 3;
       unsigned transientClosureRetries = 0;
+      bool retryResidualPairs = false;
+      llvm::DenseSet<uint64_t> retriedPairs;
+      auto retryClosurePair = [&](PairEvaluation closure) {
+        if (retryResidualPairs &&
+            closure.pair.status == SemanticProofStatus::Unknown &&
+            retriedPairs.insert(pairKey(closure.pair.lhsGraphId,
+                                        closure.pair.rhsGraphId)).second)
+          return retryUnknownPair(std::move(closure), &localSymbolicCache,
+                                  &bucketRes.oracleComparisons);
+        return closure;
+      };
       bool continueProofClassClosure = true;
       while (continueProofClassClosure) {
         bool mergedProofClasses = false;
@@ -1404,54 +2205,218 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
           if (hasClosureRepresentative[root])
             closureRoots.push_back(root);
 
-        for (size_t lhsIndex = 0; lhsIndex < closureRoots.size(); ++lhsIndex)
-          for (size_t rhsIndex = lhsIndex + 1;
-               rhsIndex < closureRoots.size(); ++rhsIndex) {
-            unsigned lhsRoot = findRoot(closureRoots[lhsIndex]);
-            unsigned rhsRoot = findRoot(closureRoots[rhsIndex]);
-            if (lhsRoot == rhsRoot)
-              continue;
-            if (shouldStop())
-              return result;
-
-            const unsigned lhsRepresentative =
-                closureRepresentatives[lhsRoot];
-            const unsigned rhsRepresentative =
-                closureRepresentatives[rhsRoot];
-            if (options.additionalCounterexampleModels != 0) {
-              const CachedCounterexampleFingerprint &lhsFingerprint =
-                  getCounterexampleFingerprint(lhsRepresentative);
-              const CachedCounterexampleFingerprint &rhsFingerprint =
-                  getCounterexampleFingerprint(rhsRepresentative);
-              if (lhsFingerprint.signature && rhsFingerprint.signature &&
-                  *lhsFingerprint.signature != *rhsFingerprint.signature)
+        if (!useParallelClosure)
+          for (size_t lhsIndex = 0; lhsIndex < closureRoots.size(); ++lhsIndex)
+            for (size_t rhsIndex = lhsIndex + 1;
+                 rhsIndex < closureRoots.size(); ++rhsIndex) {
+              unsigned lhsRoot = findRoot(closureRoots[lhsIndex]);
+              unsigned rhsRoot = findRoot(closureRoots[rhsIndex]);
+              if (lhsRoot == rhsRoot)
                 continue;
-            }
+              if (shouldStop()) {
+                bucketRes.interrupted = true;
+                return;
+              }
 
-            PairEvaluation closure =
-                evaluatePair(lhsRepresentative, rhsRepresentative);
-            if (closure.pair.status == SemanticProofStatus::Unknown) {
-              sawUnknownProofClass = true;
-              continue;
+              const unsigned lhsRepresentative =
+                  closureRepresentatives[lhsRoot];
+              const unsigned rhsRepresentative =
+                  closureRepresentatives[rhsRoot];
+              if (options.additionalCounterexampleModels != 0) {
+                const CachedCounterexampleFingerprint &lhsFingerprint =
+                    getCounterexampleFingerprint(lhsRepresentative);
+                const CachedCounterexampleFingerprint &rhsFingerprint =
+                    getCounterexampleFingerprint(rhsRepresentative);
+                if (lhsFingerprint.signature && rhsFingerprint.signature &&
+                    *lhsFingerprint.signature != *rhsFingerprint.signature)
+                  continue;
+              }
+
+              quotientTested.fetch_add(1, std::memory_order_relaxed);
+              reportQuotientProgress("closure", quotientBucketIndex, 0,
+                                     groups.size(), closureRoots.size());
+              PairEvaluation closure = evaluatePair(
+                  lhsRepresentative, rhsRepresentative,
+                  /*replaySerializedCertificate=*/true, &localSymbolicCache,
+                  &bucketRes.oracleComparisons);
+              closure = retryClosurePair(std::move(closure));
+              if (closure.pair.status == SemanticProofStatus::Unknown) {
+                quotientUnknown.fetch_add(1, std::memory_order_relaxed);
+                sawUnknownProofClass = true;
+                continue;
+              }
+              if (closure.pair.status != SemanticProofStatus::Proved) {
+                quotientRefuted.fetch_add(1, std::memory_order_relaxed);
+                continue;
+              }
+              quotientProved.fetch_add(1, std::memory_order_relaxed);
+              retainGraphKeys(closure.pair);
+              bucketRes.pairs.push_back(std::move(closure.pair));
+              ++bucketRes.provedPairs;
+              if (unite(lhsRoot, rhsRoot))
+                mergedProofClasses = true;
             }
-            if (closure.pair.status != SemanticProofStatus::Proved)
-              continue;
-            retainGraphKeys(closure.pair);
-            result.pairs.push_back(std::move(closure.pair));
-            ++result.provedPairs;
-            lhsRoot = findRoot(lhsRoot);
-            rhsRoot = findRoot(rhsRoot);
-            if (lhsRoot != rhsRoot) {
-              parent[rhsRoot] = lhsRoot;
-              mergedProofClasses = true;
+        if (useParallelClosure) {
+          // G12: replay the serial closure decision procedure in bounded
+          // windows. Each window snapshots its root-distinct candidate pairs
+          // at the current union-find state, evaluates the outcomes
+          // concurrently (workers only read the probe caches and
+          // precomputed counterexample fingerprints), and then replays the
+          // serial visit order against those outcomes. Roots merge but
+          // never split, so every root-distinct pair the replay visits was
+          // snapshotted; pairs whose representatives changed through
+          // mid-window merges fall back to the serial oracle path and stay
+          // byte-identical to the serial schedule.
+          if (options.additionalCounterexampleModels != 0)
+            for (unsigned root : closureRoots)
+              getCounterexampleFingerprint(closureRepresentatives[root]);
+          size_t windowBegin = 0;
+          while (windowBegin < closureRoots.size()) {
+            SmallVector<unsigned, 64> windowLhsReps;
+            SmallVector<unsigned, 64> windowRhsReps;
+            size_t windowEnd = windowBegin;
+            unsigned windowPairs = 0;
+            size_t lhsIndex = windowBegin;
+            for (; lhsIndex < closureRoots.size(); ++lhsIndex) {
+              const unsigned lhsRoot = findRoot(closureRoots[lhsIndex]);
+              size_t rhsIndex = lhsIndex + 1;
+              for (; rhsIndex < closureRoots.size(); ++rhsIndex) {
+                if (windowPairs >= kQuotientBatchSize)
+                  break;
+                const unsigned rhsRoot = findRoot(closureRoots[rhsIndex]);
+                if (lhsRoot == rhsRoot)
+                  continue;
+                // G12b: mirror the serial closure's counterexample-signature
+                // filter here. Without it every window speculatively evaluates
+                // the full quadratic candidate set on the oracle even though
+                // the replay discards signature-differing pairs, which turns
+                // large closures (thousands of roots) into a multi-hour grind
+                // the serial schedule finishes in seconds. Pairs whose
+                // representatives change through a mid-window merge are not
+                // in the window map, and the replay falls back to the live
+                // oracle for them, so byte-identity is preserved.
+                if (options.additionalCounterexampleModels != 0) {
+                  const CachedCounterexampleFingerprint &windowLhsFingerprint =
+                      getCounterexampleFingerprint(
+                          closureRepresentatives[lhsRoot]);
+                  const CachedCounterexampleFingerprint &windowRhsFingerprint =
+                      getCounterexampleFingerprint(
+                          closureRepresentatives[rhsRoot]);
+                  if (windowLhsFingerprint.signature &&
+                      windowRhsFingerprint.signature &&
+                      *windowLhsFingerprint.signature !=
+                          *windowRhsFingerprint.signature)
+                    continue;
+                }
+                windowLhsReps.push_back(closureRepresentatives[lhsRoot]);
+                windowRhsReps.push_back(closureRepresentatives[rhsRoot]);
+                ++windowPairs;
+              }
+              if (windowPairs >= kQuotientBatchSize &&
+                  rhsIndex < closureRoots.size()) {
+                // The cap cut this row short: exclude it from the window so
+                // the replay never visits pairs that were not snapshotted.
+                break;
+              }
+              windowEnd = lhsIndex + 1;
             }
+            if (!windowLhsReps.empty()) {
+              std::vector<PairOutcome> windowOutcomes(windowLhsReps.size());
+              parallelForWork(
+                  windowLhsReps.size(), result.counterexampleJobs,
+                  [&](unsigned index) {
+                    windowOutcomes[index] = computePairOutcome(
+                        windowLhsReps[index], windowRhsReps[index],
+                        &localSymbolicCache);
+                  });
+              if (shouldStop()) {
+                bucketRes.interrupted = true;
+                return;
+              }
+              llvm::DenseMap<uint64_t, PairOutcome> windowMap;
+              for (unsigned index = 0; index < windowLhsReps.size(); ++index)
+                windowMap.try_emplace(
+                    pairKey(windowLhsReps[index], windowRhsReps[index]),
+                    std::move(windowOutcomes[index]));
+              for (size_t lhsIndex = windowBegin; lhsIndex < windowEnd;
+                   ++lhsIndex)
+                for (size_t rhsIndex = lhsIndex + 1;
+                     rhsIndex < closureRoots.size(); ++rhsIndex) {
+                  unsigned lhsRoot = findRoot(closureRoots[lhsIndex]);
+                  unsigned rhsRoot = findRoot(closureRoots[rhsIndex]);
+                  if (lhsRoot == rhsRoot)
+                    continue;
+                  if (shouldStop()) {
+                    bucketRes.interrupted = true;
+                    return;
+                  }
+                  const unsigned lhsRepresentative =
+                      closureRepresentatives[lhsRoot];
+                  const unsigned rhsRepresentative =
+                      closureRepresentatives[rhsRoot];
+                  if (options.additionalCounterexampleModels != 0) {
+                    const CachedCounterexampleFingerprint &lhsFingerprint =
+                        getCounterexampleFingerprint(lhsRepresentative);
+                    const CachedCounterexampleFingerprint &rhsFingerprint =
+                        getCounterexampleFingerprint(rhsRepresentative);
+                    if (lhsFingerprint.signature &&
+                        rhsFingerprint.signature &&
+                        *lhsFingerprint.signature !=
+                            *rhsFingerprint.signature)
+                      continue;
+                  }
+                  PairEvaluation closure;
+                  auto foundOutcome = windowMap.find(
+                      pairKey(lhsRepresentative, rhsRepresentative));
+                  if (foundOutcome != windowMap.end()) {
+                    closure = finishPairEvaluation(
+                        lhsRepresentative, rhsRepresentative,
+                        foundOutcome->second,
+                        /*replaySerializedCertificate=*/true,
+                        &localSymbolicCache, &bucketRes.oracleComparisons);
+                  } else {
+                    quotientTested.fetch_add(1, std::memory_order_relaxed);
+                    closure = evaluatePair(
+                        lhsRepresentative, rhsRepresentative,
+                        /*replaySerializedCertificate=*/true,
+                        &localSymbolicCache, &bucketRes.oracleComparisons);
+                  }
+                  closure = retryClosurePair(std::move(closure));
+                  if (closure.pair.status ==
+                      SemanticProofStatus::Unknown) {
+                    quotientUnknown.fetch_add(1, std::memory_order_relaxed);
+                    sawUnknownProofClass = true;
+                    continue;
+                  }
+                  if (closure.pair.status !=
+                      SemanticProofStatus::Proved) {
+                    quotientRefuted.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                  }
+                  quotientProved.fetch_add(1, std::memory_order_relaxed);
+                  retainGraphKeys(closure.pair);
+                  bucketRes.pairs.push_back(std::move(closure.pair));
+                  ++bucketRes.provedPairs;
+                  if (unite(lhsRoot, rhsRoot))
+                    mergedProofClasses = true;
+                }
+            }
+            reportQuotientProgress("closure", quotientBucketIndex, 0,
+                                   groups.size(), closureRoots.size());
+            windowBegin = windowEnd;
           }
+        }
         if (mergedProofClasses) {
           transientClosureRetries = 0;
           continue;
         }
+        if (sawUnknownProofClass && options.residualProofOracle &&
+            !retryResidualPairs) {
+          retryResidualPairs = true;
+          continue;
+        }
         continueProofClassClosure =
-            sawUnknownProofClass &&
+            sawUnknownProofClass && !retryResidualPairs &&
             transientClosureRetries++ < kMaximumTransientClosureRetries;
       }
 
@@ -1473,13 +2438,13 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
           classRoots.push_back(root);
           logicallyProved += chooseTwo(classGraphCounts[root]);
         }
-      result.semanticQuotientClasses += classRoots.size();
-      const uint64_t directProofs = result.provedPairs - provedBeforeBucket;
+      bucketRes.semanticQuotientClasses += classRoots.size();
+      const uint64_t directProofs = bucketRes.provedPairs - provedBeforeBucket;
       if (logicallyProved < directProofs) {
-        result.interrupted = true;
-        return result;
+        bucketRes.interrupted = true;
+        return;
       }
-      result.transitivelyProvedPairs += logicallyProved - directProofs;
+      bucketRes.transitivelyProvedPairs += logicallyProved - directProofs;
 
       // Representatives of the final proof classes cannot be equal.  Compute
       // different-signature Cartesian products arithmetically, then invoke the
@@ -1518,14 +2483,16 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
       for (const SignedClassBucket &bucket : signedClassBuckets) {
         uint64_t counterexamplePairs =
             previousSignedGraphCount * bucket.graphCount;
-        result.refutedPairs += counterexamplePairs;
-        result.counterexampleRefutedPairs += counterexamplePairs;
+        bucketRes.refutedPairs += counterexamplePairs;
+        bucketRes.counterexampleRefutedPairs += counterexamplePairs;
         previousSignedGraphCount += bucket.graphCount;
       }
 
       auto classifyClassPair = [&](unsigned lhsRoot, unsigned rhsRoot) {
         PairEvaluation evaluation = evaluatePair(
-            classRepresentatives[lhsRoot], classRepresentatives[rhsRoot]);
+            classRepresentatives[lhsRoot], classRepresentatives[rhsRoot],
+            /*replaySerializedCertificate=*/true, &localSymbolicCache,
+            &bucketRes.oracleComparisons);
         uint64_t multiplicity =
             classGraphCounts[lhsRoot] * classGraphCounts[rhsRoot];
         switch (evaluation.pair.status) {
@@ -1538,14 +2505,14 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
               "semantic quotient missed a provable class merge";
           [[fallthrough]];
         case SemanticProofStatus::Unknown:
-          result.unknownPairs += multiplicity;
+          bucketRes.unknownPairs += multiplicity;
           retainGraphKeys(evaluation.pair);
-          result.pairs.push_back(std::move(evaluation.pair));
+          bucketRes.pairs.push_back(std::move(evaluation.pair));
           break;
         case SemanticProofStatus::Refuted:
-          result.refutedPairs += multiplicity;
+          bucketRes.refutedPairs += multiplicity;
           if (evaluation.counterexampleRefuted)
-            result.counterexampleRefutedPairs += multiplicity;
+            bucketRes.counterexampleRefutedPairs += multiplicity;
           break;
         }
       };
@@ -1553,8 +2520,10 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
       for (const SignedClassBucket &bucket : signedClassBuckets)
         for (size_t lhs = 0; lhs < bucket.roots.size(); ++lhs)
           for (size_t rhs = lhs + 1; rhs < bucket.roots.size(); ++rhs) {
-            if (shouldStop())
-              return result;
+            if (shouldStop()) {
+              bucketRes.interrupted = true;
+              return;
+            }
             classifyClassPair(bucket.roots[lhs], bucket.roots[rhs]);
           }
 
@@ -1567,12 +2536,75 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
         for (size_t rhs = 0; rhs < classRoots.size(); ++rhs) {
           if (rhs == lhs || (!classSignatures[rhs] && rhs < lhs))
             continue;
-          if (shouldStop())
-            return result;
+          if (shouldStop()) {
+            bucketRes.interrupted = true;
+            return;
+          }
           classifyClassPair(classRoots[lhs], classRoots[rhs]);
         }
       }
+    };
+
+    auto mergeBucketResult = [&](BucketQuotientResult &bRes) {
+      if (bRes.interrupted)
+        result.interrupted = true;
+      result.semanticQuotientGroups += bRes.semanticQuotientGroups;
+      result.semanticQuotientClasses += bRes.semanticQuotientClasses;
+      result.provedPairs += bRes.provedPairs;
+      result.transitivelyProvedPairs += bRes.transitivelyProvedPairs;
+      result.unknownPairs += bRes.unknownPairs;
+      result.refutedPairs += bRes.refutedPairs;
+      result.counterexampleRefutedPairs += bRes.counterexampleRefutedPairs;
+      result.oracleComparisons += bRes.oracleComparisons;
+      result.pairs.insert(result.pairs.end(),
+                          std::make_move_iterator(bRes.pairs.begin()),
+                          std::make_move_iterator(bRes.pairs.end()));
+    };
+
+    if (!options.parallelSemanticQuotient) {
+      for (auto [quotientBucketIndex, bucket] :
+           llvm::enumerate(fingerprints.buckets)) {
+        if (bucket.graphIds.size() < 2)
+          continue;
+        BucketQuotientResult bucketRes;
+        processBucket(quotientBucketIndex, bucket, bucketRes);
+        mergeBucketResult(bucketRes);
+        if (result.interrupted)
+          return result;
+      }
+    } else {
+      SmallVector<unsigned, 0> activeBucketIndices;
+      activeBucketIndices.reserve(fingerprints.buckets.size());
+      for (auto [index, bucket] : llvm::enumerate(fingerprints.buckets)) {
+        if (bucket.graphIds.size() >= 2)
+          activeBucketIndices.push_back(index);
+      }
+      // Longest-Processing-Time-first (LPT) scheduling: order largest
+      // buckets first so heavy buckets start immediately and worker fleet
+      // finishes small buckets without tail latency.
+      llvm::sort(activeBucketIndices, [&](unsigned lhs, unsigned rhs) {
+        return fingerprints.buckets[lhs].graphIds.size() >
+               fingerprints.buckets[rhs].graphIds.size();
+      });
+
+      std::vector<BucketQuotientResult> bucketResults(
+          fingerprints.buckets.size());
+      parallelForWork(
+          activeBucketIndices.size(), result.counterexampleJobs,
+          [&](unsigned activeIndex) {
+            unsigned quotientBucketIndex = activeBucketIndices[activeIndex];
+            const auto &bucket = fingerprints.buckets[quotientBucketIndex];
+            processBucket(quotientBucketIndex, bucket,
+                          bucketResults[quotientBucketIndex]);
+          });
+
+      for (BucketQuotientResult &bRes : bucketResults) {
+        mergeBucketResult(bRes);
+      }
+      if (result.interrupted)
+        return result;
     }
+
     result.processedPairs = result.candidatePairs;
     if (result.provedPairs + result.transitivelyProvedPairs +
             result.refutedPairs + result.unknownPairs !=
@@ -1639,6 +2671,7 @@ OfflineEquivalenceProofResult OfflineEquivalenceProver::prove(
       continue;
     }
     PairEvaluation evaluation = evaluatePair(lhsGraphId, rhsGraphId);
+    evaluation = retryUnknownPair(std::move(evaluation), nullptr, nullptr);
     OfflineSemanticProofPair &pair = evaluation.pair;
     if (evaluation.counterexampleRefuted)
       ++result.counterexampleRefutedPairs;

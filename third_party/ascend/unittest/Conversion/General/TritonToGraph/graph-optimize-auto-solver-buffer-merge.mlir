@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --graph-optimize="rule-mask=2048 auto-graph-rule-database=%ags_buffer_merge_db" | FileCheck %s
+// RUN: triton-opt %s --graph-optimize="rule-mask=1024 auto-graph-rule-database=%ags_buffer_merge_db" | FileCheck %s
 //
 // The database is generated from the finite semantic universe, not from this
 // topology.  This file is the blind online acceptance test for the static C12

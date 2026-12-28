@@ -42,6 +42,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/JSON.h"
@@ -53,6 +54,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -171,7 +173,8 @@ llvm::cl::opt<bool> enumerateGraphs(
 
 llvm::cl::opt<unsigned> maxEnumeratedGraphs(
     "max-enumerated-graphs",
-    llvm::cl::desc("Safety limit; hitting it makes enumeration incomplete"),
+    llvm::cl::desc("Safety limit; hitting it makes enumeration incomplete "
+                   "(0 means unlimited; RSS policy remains active)"),
     llvm::cl::init(1000000));
 
 llvm::cl::opt<bool> quotientEquivalentOperands(
@@ -214,6 +217,18 @@ llvm::cl::opt<std::string> enumerationPrefixInput(
     llvm::cl::desc("Load a hash-bound complete lower-layer graph prefix and "
                    "enumerate only the remaining layers"),
     llvm::cl::value_desc("filename"), llvm::cl::init(""));
+
+llvm::cl::opt<bool> lazyPrefixSemanticReplay(
+    "lazy-prefix-semantic-replay",
+    llvm::cl::desc("Re-denote only selected cached prefix operands while "
+                   "extending a hash-bound final-layer shard"),
+    llvm::cl::init(false));
+
+llvm::cl::opt<bool> trustEnumerationPrefixHash(
+    "trust-enumeration-prefix-hash",
+    llvm::cl::desc("Trust the already recorded prefix stable hash and skip "
+                   "the repeated multi-gigabyte rehash"),
+    llvm::cl::init(false));
 
 llvm::cl::opt<std::string> enumerationPrefixOutput(
     "enumeration-prefix-output",
@@ -301,6 +316,64 @@ llvm::cl::opt<unsigned> z3ProofBitBlastJobs(
     llvm::cl::desc("Maximum concurrent explicit bit-blast/SAT retries"),
     llvm::cl::init(8));
 
+llvm::cl::opt<unsigned> z3ProofRlimit(
+    "z3-proof-rlimit",
+    llvm::cl::desc("Deterministic per-query Z3 resource budget; zero keeps "
+                   "wall-clock timeouts. When nonzero every ladder stage "
+                   "replaces its wall-clock timeout with an rlimit budget "
+                   "scaled from this value (retry 8x, bit-blast/qfaufbv/"
+                   "shift-domain 16x) plus a 1h safety wall, making query "
+                   "outcomes load-independent and byte-reproducible across "
+                   "serial and parallel schedules"),
+    llvm::cl::init(0));
+
+llvm::cl::opt<unsigned> z3ResidualProofRlimit(
+    "z3-residual-proof-rlimit",
+    llvm::cl::desc("Retry unresolved proof classes with this Z3 resource "
+                   "budget; zero disables the residual pass"),
+    llvm::cl::init(0));
+
+llvm::cl::opt<bool> pipelinedExactProbe(
+    "pipelined-exact-probe",
+    llvm::cl::desc("Advance each counterexample bucket's exact-probe rounds "
+                   "independently instead of a global round barrier"),
+    llvm::cl::init(false));
+
+llvm::cl::opt<bool> keyLevelProofMemo(
+    "key-level-proof-memo",
+    llvm::cl::desc("Consolidate exact-probe slots by stable denotation key; "
+                   "one oracle probe per distinct denotation pair"),
+    llvm::cl::init(false));
+
+llvm::cl::opt<bool> parallelSemanticClosure(
+    "parallel-semantic-closure",
+    llvm::cl::desc("Evaluate semantic-quotient closure candidates "
+                   "concurrently; byte-identical to the serial schedule"),
+    llvm::cl::init(false));
+
+llvm::cl::opt<bool> canonicalQuotientMerge(
+    "canonical-quotient-merge",
+    llvm::cl::desc("Pin each proof class to its smallest-group-index "
+                   "representative (union-by-min) so quotient merges never "
+                   "depend on discovery or worker completion order; "
+                   "semantically equivalent but not byte-identical to the "
+                   "legacy merge schedule"),
+    llvm::cl::init(false));
+
+llvm::cl::opt<bool> parallelSemanticQuotient(
+    "parallel-semantic-quotient",
+    llvm::cl::desc("Evaluate semantic-quotient buckets concurrently across "
+                   "counterexample jobs; accumulates per-bucket proof buffers "
+                   "and merges in canonical bucket order"),
+    llvm::cl::init(false));
+
+llvm::cl::opt<bool> parallelCandidateGeneration(
+    "parallel-candidate-generation",
+    llvm::cl::desc("Pipeline per-candidate enumeration generation through a "
+                   "worker pool while the serial decision procedure replays "
+                   "in submission order; byte-identical artifacts"),
+    llvm::cl::init(false));
+
 llvm::cl::opt<std::string> proofOutput(
     "proof-output",
     llvm::cl::desc("Write a pure JSON tri-state equivalence proof report"),
@@ -317,6 +390,18 @@ llvm::cl::opt<std::string> resolvedProofCacheOutput(
     llvm::cl::desc("Write restartable terminal results plus an Unknown "
                    "frontier that is scheduling state, not proof evidence"),
     llvm::cl::value_desc("filename"), llvm::cl::init(""));
+
+llvm::cl::opt<std::string> resolvedProofCacheCheckpointOutput(
+    "resolved-proof-cache-checkpoint-output",
+    llvm::cl::desc("Periodically snapshot the in-progress resolved proof "
+                   "cache to this path (atomic rename); the snapshot is a "
+                   "valid --resolved-proof-cache-input for a restarted run"),
+    llvm::cl::value_desc("filename"), llvm::cl::init(""));
+
+llvm::cl::opt<unsigned> resolvedProofCacheCheckpointSeconds(
+    "resolved-proof-cache-checkpoint-seconds",
+    llvm::cl::desc("Minimum seconds between resolved proof cache snapshots"),
+    llvm::cl::value_desc("seconds"), llvm::cl::init(0));
 
 llvm::cl::opt<std::string> eclassInput(
     "eclass-input",
@@ -480,6 +565,7 @@ static std::optional<RuleDatabase> reproveMergedDatabase(
     unsigned fingerprintJobCount, bool enableZ3, unsigned z3TimeoutMs,
     unsigned z3ContextLimit, unsigned z3RetryTimeoutMs,
     unsigned z3BitBlastTimeoutMs, unsigned z3BitBlastJobs,
+    unsigned z3Rlimit,
     bool enableStageModel, llvm::StringRef stageModelConfig,
     bool semanticQuotient, std::string &error) {
   std::optional<std::vector<OfflineTypedGraph>> reconstructed =
@@ -498,13 +584,22 @@ static std::optional<RuleDatabase> reproveMergedDatabase(
   }
 
   const SemanticEquivalenceBackend *proofBackend = nullptr;
+  std::optional<SemanticEquivalenceOracle> residualOracle;
 #if defined(TRITON_GRAPH_HAVE_Z3)
   std::unique_ptr<Z3SemanticSolver> z3ProofBackend;
+  std::unique_ptr<Z3SemanticSolver> residualBackend;
   if (enableZ3) {
     z3ProofBackend = std::make_unique<Z3SemanticSolver>(
         z3TimeoutMs, z3ContextLimit, z3RetryTimeoutMs,
-        z3BitBlastTimeoutMs, z3BitBlastJobs);
+        z3BitBlastTimeoutMs, z3BitBlastJobs, z3Rlimit);
     proofBackend = z3ProofBackend.get();
+    if (z3ResidualProofRlimit != 0) {
+      residualBackend = std::make_unique<Z3SemanticSolver>(
+          z3TimeoutMs, 1, z3RetryTimeoutMs, z3BitBlastTimeoutMs,
+          z3BitBlastJobs, z3ResidualProofRlimit,
+          /*abstractNonlinearProducts=*/true);
+      residualOracle.emplace(normalizer, residualBackend.get());
+    }
   }
 #else
   if (enableZ3) {
@@ -519,6 +614,12 @@ static std::optional<RuleDatabase> reproveMergedDatabase(
   proofOptions.pruneTransitivelyImpliedPairs = true;
   proofOptions.additionalCounterexampleModels = counterexampleModels;
   proofOptions.counterexampleJobs = fingerprintJobCount;
+  proofOptions.pipelinedExactProbe = pipelinedExactProbe;
+  proofOptions.keyLevelProofMemo = keyLevelProofMemo;
+  proofOptions.parallelSemanticClosure = parallelSemanticClosure;
+  proofOptions.canonicalQuotientMerge = canonicalQuotientMerge;
+  proofOptions.parallelSemanticQuotient = parallelSemanticQuotient;
+  proofOptions.residualProofOracle = residualOracle ? &*residualOracle : nullptr;
   OfflineEquivalenceProofResult proofs = OfflineEquivalenceProver().prove(
       *reconstructed, fingerprints, oracle, proofOptions);
   if (!proofs.isComplete()) {
@@ -615,6 +716,10 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "Offline AutoGraphSolver rule database builder\n");
 
+  if (z3ResidualProofRlimit != 0 && !useZ3Proof) {
+    llvm::errs() << "--z3-residual-proof-rlimit requires --z3-proof\n";
+    return 1;
+  }
   if (semanticQuotientMergedRuleDatabase && !reproveMergedRuleDatabase) {
     llvm::errs() << "--semantic-quotient-merged-rule-db requires "
                     "--reprove-merged-rule-db\n";
@@ -783,12 +888,11 @@ int main(int argc, char **argv) {
       llvm::errs() << "invalid AGS prefix family universe: " << error << '\n';
       return 1;
     }
-    if (enumerationPrefixOutput.empty() ||
-        !enumerationPrefixInput.empty() || spec->bounds.maxNodes == 0 ||
-        spec->bounds.maxNodes + 1 != prefixFamilySpec->bounds.maxNodes) {
+    if (enumerationPrefixOutput.empty() || spec->bounds.maxNodes == 0 ||
+        prefixFamilySpec->bounds.maxNodes <= spec->bounds.maxNodes) {
       llvm::errs() << "--enumeration-prefix-family-universe requires a "
-                      "standalone prefix output whose max_nodes is exactly "
-                      "one below the family universe\n";
+                      "standalone prefix output whose max_nodes is below "
+                      "the family universe\n";
       return 1;
     }
     GraphUniverseSpec normalizedPrefix = *spec;
@@ -796,6 +900,8 @@ int main(int argc, char **argv) {
     normalizedPrefix.name = "ags-prefix-family-compatibility";
     normalizedFamily.name = "ags-prefix-family-compatibility";
     normalizedPrefix.bounds.maxNodes = normalizedFamily.bounds.maxNodes;
+    normalizedPrefix.bounds.partitionOperatorSize =
+        normalizedFamily.bounds.partitionOperatorSize;
     normalizedPrefix.bounds.finalLayerPartitionCount = 1;
     normalizedPrefix.bounds.finalLayerPartitionIndex = 0;
     normalizedFamily.bounds.finalLayerPartitionCount = 1;
@@ -988,7 +1094,7 @@ int main(int argc, char **argv) {
         fingerprintJobs,
         useZ3Proof, z3ProofTimeoutMilliseconds, z3ContextQueryLimit,
         z3ProofRetryTimeoutMilliseconds, z3ProofBitBlastTimeoutMilliseconds,
-        z3ProofBitBlastJobs,
+        z3ProofBitBlastJobs, z3ProofRlimit,
         useStageModel || !stageModelHardwareConfig.empty(),
         stageModelHardwareConfig, semanticQuotientMergedRuleDatabase,
         reproofError);
@@ -1023,6 +1129,13 @@ int main(int argc, char **argv) {
   }
 
   if (enumerateGraphs) {
+    // A zero graph limit is the explicit unlimited mode used for long-running
+    // partitioned production enumeration.  Keep the internal representation
+    // as the existing size_t bound so prefix readers and addGraph share one
+    // consistent limit without special cases in their critical sections.
+    const size_t graphLimit =
+        maxEnumeratedGraphs == 0 ? std::numeric_limits<size_t>::max()
+                                 : static_cast<size_t>(maxEnumeratedGraphs);
     GraphOptimizationOptions options;
     options.compileOn91095 = spec->target == "ascend910_95" ||
                              spec->target == "ascend950dt";
@@ -1031,7 +1144,8 @@ int main(int argc, char **argv) {
                                             spec->bounds.maxOperands);
     OfflineTypeDomain typeDomain = buildOfflineTypeDomain(context, *spec);
     OfflineEnumerationOptions enumerationOptions;
-    enumerationOptions.maxGraphs = maxEnumeratedGraphs;
+    enumerationOptions.maxGraphs = graphLimit;
+    enumerationOptions.parallelCandidateGeneration = parallelCandidateGeneration;
     enumerationOptions.semantics = &semantics;
     TensorSemanticNormalizer quotientNormalizer;
     enumerationOptions.normalizer = &quotientNormalizer;
@@ -1057,27 +1171,58 @@ int main(int argc, char **argv) {
         return 1;
       }
       std::string cacheError;
-      prefixCache = OfflineEnumerationPrefixCache::fromJSON(
-          input.get()->getBuffer(), context, cacheError,
-          maxEnumeratedGraphs);
+      llvm::StringRef prefixBytes = input.get()->getBuffer();
+      const bool binaryPrefix =
+          prefixBytes.starts_with("AGS_ENUMERATION_PREFIX_BIN_V1\n");
+      if (binaryPrefix)
+        prefixCache = OfflineEnumerationPrefixCache::fromBinary(
+            prefixBytes, context, cacheError, graphLimit,
+            !trustEnumerationPrefixHash);
+      else
+        prefixCache = OfflineEnumerationPrefixCache::fromJSON(
+            prefixBytes, context, cacheError, graphLimit,
+            !trustEnumerationPrefixHash);
       if (!prefixCache) {
         llvm::errs() << "invalid enumeration prefix cache '"
                      << enumerationPrefixInput << "': " << cacheError
                      << '\n';
         return 1;
       }
-      GraphUniverseSpec partitionFamily = *spec;
+      GraphUniverseSpec partitionFamily = prefixFamilySpec
+                                              ? *prefixFamilySpec
+                                              : *spec;
       partitionFamily.name = "ags-final-layer-partition-family";
       partitionFamily.bounds.finalLayerPartitionIndex = 0;
-      const std::string expectedFamilyHash =
-          partitionFamily.getStableHash();
+      // A standalone shared prefix is generated at max_nodes-1 with the
+      // default single-partition bounds, but its family hash is explicitly
+      // bound to the eventual partitioned family.  Keep the consumer's
+      // partition count for that form; otherwise the cache metadata (count=1)
+      // would make a valid shared prefix appear incompatible with every
+      // final-layer shard.  A cache that records a real boundary partition
+      // still overrides the family fields as before.
+      const bool sharedPrefixMetadata =
+          prefixCache->partitionMetadataPresent &&
+          prefixCache->partitionCount == 1 &&
+          prefixCache->partitionIndex == 0 &&
+          prefixCache->partitionOperatorSize ==
+              prefixCache->maximumOperatorSize;
+      if (prefixCache->partitionMetadataPresent &&
+          !sharedPrefixMetadata) {
+        partitionFamily.bounds.partitionOperatorSize =
+            prefixCache->partitionOperatorSize;
+        partitionFamily.bounds.finalLayerPartitionCount =
+            prefixCache->partitionCount;
+      }
+      const std::string expectedFamilyHash = partitionFamily.getStableHash();
       const std::string expectedSemanticsHash =
           getBuiltinTTOpSemanticsStableHash();
       if (prefixCache->partitionFamilyHash != expectedFamilyHash ||
           prefixCache->semanticsHash != expectedSemanticsHash ||
-          prefixCache->maximumOperatorSize + 1 != spec->bounds.maxNodes ||
+          prefixCache->maximumOperatorSize >= spec->bounds.maxNodes ||
           prefixCache->quotientEquivalentOperands !=
-              quotientEquivalentOperands) {
+              quotientEquivalentOperands ||
+          (prefixCache->semanticFrontierCatalogOnly &&
+           !semanticFrontierCatalogOnly)) {
         llvm::errs()
             << "enumeration prefix cache is incompatible: family="
             << prefixCache->partitionFamilyHash << " expected="
@@ -1085,9 +1230,11 @@ int main(int argc, char **argv) {
             << prefixCache->semanticsHash << " expected="
             << expectedSemanticsHash << ", maximum_operator_size="
             << prefixCache->maximumOperatorSize << " expected="
-            << (spec->bounds.maxNodes - 1) << ", quotient="
+            << "<" << spec->bounds.maxNodes << ", quotient="
             << prefixCache->quotientEquivalentOperands << " expected="
-            << quotientEquivalentOperands << '\n';
+            << quotientEquivalentOperands << ", semantic_frontier="
+            << prefixCache->semanticFrontierCatalogOnly << " expected="
+            << semanticFrontierCatalogOnly << '\n';
         return 1;
       }
       // ru_maxrss records the true parser peak even if the streaming reader
@@ -1098,6 +1245,7 @@ int main(int argc, char **argv) {
         return 6;
       enumerationOptions.prefixCache = &*prefixCache;
       enumerationOptions.consumePrefixCache = true;
+      enumerationOptions.lazyPrefixSemanticReplay = lazyPrefixSemanticReplay;
       const std::string &cacheHash =
           prefixCache->validatedStableHash.empty()
               ? (prefixCache->validatedStableHash =
@@ -1206,6 +1354,8 @@ int main(int argc, char **argv) {
       }
       std::string cacheError;
       std::error_code outputError;
+      const std::chrono::steady_clock::time_point prefixSerializeStart =
+          std::chrono::steady_clock::now();
       llvm::raw_fd_ostream output(enumerationPrefixOutput, outputError);
       if (outputError ||
           !OfflineEnumerationPrefixCache::writeJSONFromEnumeration(
@@ -1221,6 +1371,14 @@ int main(int argc, char **argv) {
         return 1;
       }
       output.flush();
+      llvm::errs() << "[ags-enum] prefix_serialize bytes="
+                   << output.tell()
+                   << " wall_s="
+                   << std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() -
+                          prefixSerializeStart)
+                          .count()
+                   << '\n';
       if (output.has_error()) {
         llvm::errs() << "cannot finish enumeration prefix cache '"
                      << enumerationPrefixOutput << "'\n";
@@ -1288,14 +1446,24 @@ int main(int argc, char **argv) {
           }
         }
         const SemanticEquivalenceBackend *proofBackend = nullptr;
+        std::optional<SemanticEquivalenceOracle> residualOracle;
 #if defined(TRITON_GRAPH_HAVE_Z3)
         std::unique_ptr<Z3SemanticSolver> z3ProofBackend;
+        std::unique_ptr<Z3SemanticSolver> residualBackend;
         if (useZ3Proof) {
           z3ProofBackend = std::make_unique<Z3SemanticSolver>(
               z3ProofTimeoutMilliseconds, z3ContextQueryLimit,
               z3ProofRetryTimeoutMilliseconds,
-              z3ProofBitBlastTimeoutMilliseconds, z3ProofBitBlastJobs);
+              z3ProofBitBlastTimeoutMilliseconds, z3ProofBitBlastJobs,
+              z3ProofRlimit);
           proofBackend = z3ProofBackend.get();
+          if (z3ResidualProofRlimit != 0) {
+            residualBackend = std::make_unique<Z3SemanticSolver>(
+                z3ProofTimeoutMilliseconds, 1, z3ProofRetryTimeoutMilliseconds,
+                z3ProofBitBlastTimeoutMilliseconds, z3ProofBitBlastJobs,
+                z3ResidualProofRlimit, /*abstractNonlinearProducts=*/true);
+            residualOracle.emplace(normalizer, residualBackend.get());
+          }
         }
 #else
         if (useZ3Proof) {
@@ -1311,9 +1479,41 @@ int main(int argc, char **argv) {
         proofOptions.pruneTransitivelyImpliedPairs = true;
         proofOptions.additionalCounterexampleModels = counterexampleModels;
         proofOptions.counterexampleJobs = fingerprintJobs;
+        proofOptions.pipelinedExactProbe = pipelinedExactProbe;
+        proofOptions.keyLevelProofMemo = keyLevelProofMemo;
+        proofOptions.parallelSemanticClosure = parallelSemanticClosure;
+        proofOptions.canonicalQuotientMerge = canonicalQuotientMerge;
+        proofOptions.parallelSemanticQuotient = parallelSemanticQuotient;
+        proofOptions.residualProofOracle =
+            residualOracle ? &*residualOracle : nullptr;
         proofOptions.shouldStop = enumerationOptions.shouldStop;
         proofOptions.resolvedProofCache =
             priorResolvedProofCache ? &*priorResolvedProofCache : nullptr;
+        proofOptions.retainResolvedProofCache =
+            !resolvedProofCacheOutput.empty();
+        proofOptions.resolvedProofCacheUniverseHash = spec->getStableHash();
+        if (!resolvedProofCacheCheckpointOutput.empty() &&
+            resolvedProofCacheCheckpointSeconds != 0) {
+          proofOptions.resolvedProofCacheCheckpointSeconds =
+              resolvedProofCacheCheckpointSeconds;
+          proofOptions.resolvedProofCacheCheckpoint =
+              [thisPtr = &resolvedProofCacheCheckpointOutput](
+                  const OfflineResolvedProofCache &cache) {
+                const std::string tmpPath = *thisPtr + ".tmp";
+                if (!writeStreamingReport(
+                        tmpPath, "resolved proof cache checkpoint",
+                        [&](llvm::raw_ostream &output) {
+                          cache.writeJSON(output);
+                        }))
+                  return;
+                std::error_code renameError =
+                    llvm::sys::fs::rename(tmpPath, *thisPtr);
+                if (renameError)
+                  llvm::errs() << "resolved proof cache checkpoint rename "
+                                  "failed: "
+                               << renameError.message() << '\n';
+              };
+        }
         OfflineEquivalenceProofResult proofs =
             OfflineEquivalenceProver().prove(enumeration.graphs, fingerprints,
                                              oracle, proofOptions);
@@ -1372,6 +1572,13 @@ int main(int argc, char **argv) {
                      << proofs.counterexampleJobs
                      << '\n';
 #if defined(TRITON_GRAPH_HAVE_Z3)
+        if (residualBackend) {
+          auto statistics = residualBackend->getStatistics();
+          llvm::outs() << "z3_residual_queries=" << statistics.queries << '\n'
+                       << "z3_residual_proved=" << statistics.proved << '\n'
+                       << "z3_residual_refuted=" << statistics.refuted << '\n'
+                       << "z3_residual_unknown=" << statistics.unknown << '\n';
+        }
         if (z3ProofBackend) {
           Z3SemanticSolverStatistics statistics =
               z3ProofBackend->getStatistics();

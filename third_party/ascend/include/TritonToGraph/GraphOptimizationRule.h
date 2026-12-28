@@ -104,10 +104,13 @@ std::unique_ptr<GraphOptimizationRule> createReservedGraphOptimizationRule(
     ReservedGraphOptimizationRuleOptions options);
 
 std::unique_ptr<GraphOptimizationRule> createTransposePointwiseReorderRule();
+// Transitional handwritten POC.  The rule shares the AutoGraphSolver mask
+// until its semantic contract is migrated to an AGS RuleDB entry.
+std::unique_ptr<GraphOptimizationRule> createSortWithIndexBuiltinRule();
 std::unique_ptr<GraphOptimizationRule> createLoadStoreTransposeRule();
 std::unique_ptr<GraphOptimizationRule>
 createStoreCoalescingRule(unsigned ubCapacityBytes,
-                          const StoreCoalescingRuleOptions &options);
+                          const StoreCoalescingRuleOptions &options = {});
 std::unique_ptr<GraphOptimizationRule>
 createRowCoalescingRule(bool enableLegacy = true);
 std::unique_ptr<GraphOptimizationRule> createDiagonalMaskRemovalRule();
@@ -122,6 +125,26 @@ std::unique_ptr<GraphOptimizationRule>
 createConvertModuloToMaskRuleForAutoGraphSolver();
 std::unique_ptr<GraphOptimizationProvider>
 createAutoGraphSolverAdapter(const GraphOptimizationOptions &options);
+
+std::unique_ptr<GraphOptimizationRule> createSelectedBlockScanRule();
+std::unique_ptr<GraphOptimizationRule> createIndependentAxisTensorizeRule(
+    const IndependentAxisTensorizeRuleOptions &options);
+std::unique_ptr<GraphOptimizationRule> createPersistentTaskStripMiningRule(
+    const PersistentTaskStripMiningRuleOptions &options);
+LogicalResult materializePersistentTaskStripMiningCandidate(
+    ModuleOp module, triton::FuncOp function, const ResourceSnapshot &resources,
+    unsigned requestedBlockT, CandidateEvaluation *evaluation = nullptr,
+    bool deferIntermediateResourceRejection = false);
+std::unique_ptr<GraphOptimizationRule> createResidentLoadForwardingRule(
+    const ResidentLoadForwardingRuleOptions &options);
+std::unique_ptr<GraphOptimizationRule>
+createIntermediatePrecisionBoundaryElisionRule(
+    const IntermediatePrecisionBoundaryElisionRuleOptions &options);
+std::unique_ptr<GraphOptimizationRule> createStoreCoveragePlanningRule(
+    const StoreCoveragePlanningRuleOptions &options);
+std::unique_ptr<GraphOptimizationRule> createContiguousBlockAccessFormationRule(
+    const ContiguousBlockAccessFormationRuleOptions &options);
+std::unique_ptr<GraphOptimizationRule> createQueryRowBatchingRule();
 
 } // namespace cfg
 } // namespace triton

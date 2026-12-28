@@ -138,11 +138,80 @@ struct OfflineEquivalenceProofOptions {
   // signatures or proof relation.
   unsigned counterexampleJobs = 1;
 
+  // Advance each counterexample bucket's exact-probe rounds independently
+  // instead of a global round barrier. A bucket's rounds depend only on its
+  // own survivors, so the proof relation is unchanged; only the completion
+  // order of the per-pair bookkeeping differs from the barrier schedule.
+  bool pipelinedExactProbe = false;
+
+  // Consolidate exact-probe slots by stable denotation key before dispatch.
+  // The equivalence oracle is a pure function of the two normalized
+  // denotations, so bucket members sharing one denotation key share one
+  // probe answer and one replayable certificate. One probe per distinct key
+  // is dispatched and its outcome is expanded back to every member during
+  // bookkeeping; the proof relation and emitted certificates are unchanged.
+  bool keyLevelProofMemo = false;
+
+  // G12: evaluate the semantic-quotient closure candidates concurrently.
+  // Each iteration snapshots its root-distinct candidate pairs, evaluates
+  // the outcomes in parallel (workers only read the probe caches), and then
+  // replays the serial decision procedure against those outcomes. Roots
+  // merge but never split inside an iteration, merges are applied in the
+  // serial visit order, and outcome lookups miss only on pairs whose roots
+  // merged mid-iteration (those fall back to the serial oracle call), so
+  // the proof relation, emitted certificates, and cache contents are
+  // byte-identical to the serial schedule.
+  bool parallelSemanticClosure = false;
+
+  // (c) Canonical-order quotient merge. The union-find root of a proof
+  // class is always its smallest group index (union-by-min), and every
+  // semantic group's graph ids are sorted, so the class representative
+  // (groups[root].graphIds.front()) is a pure function of class
+  // membership. Neither the order in which proved equalities are
+  // discovered inside a bucket nor the completion order of parallel
+  // snapshot workers can change which representative a later comparison
+  // targets. This removes the cross-run representative-selection noise
+  // band at its source; the emitted certificate edges and the compared
+  // pair set differ from the legacy merge order, so byte identity with
+  // legacy runs is not preserved (the semantic quotient classes and Proved
+  // soundness are the acceptance gate instead).
+  bool canonicalQuotientMerge = false;
+
+  // BSP bucket-level parallel quotient. Fingerprint buckets are mutually
+  // disjoint equivalence candidate domains; evaluate buckets concurrently
+  // across counterexampleJobs workers. Each bucket accumulates its local
+  // proof pairs and counters into a private buffer, and completed buffers
+  // are merged in canonical bucket order at the end. Output order and
+  // certificates are identical to the serial schedule.
+  bool parallelSemanticQuotient = false;
+
+  // Retry unresolved class representatives after the primary closure settles.
+  // Certificates obtained by this oracle must replay with the same oracle.
+  const SemanticEquivalenceOracle *residualProofOracle = nullptr;
+
   // Optional restart state from an earlier interrupted offline proof run.
   // Replayable Proved and deterministic Refuted entries are reused. Pending
   // Unknown entries are only a priority frontier and are retried with the
   // current solver budget.
   const OfflineResolvedProofCache *resolvedProofCache = nullptr;
+  // Keep the restart artifacts for callers that request them. Disabling this
+  // leaves the live comparison caches and the proof forest in use.
+  bool retainResolvedProofCache = true;
+
+  // Periodic crash-safety checkpoint for the in-progress resolved proof
+  // cache. When the interval is non-zero and the callback set, the
+  // single-threaded pair driver invokes the callback with the current cache
+  // at most once per interval; the callback owns atomic file replacement.
+  // Checkpoints only observe the cache between main-thread mutations, so
+  // they never alter the proof relation and need no synchronization.
+  std::function<void(const OfflineResolvedProofCache &)>
+      resolvedProofCacheCheckpoint;
+  unsigned resolvedProofCacheCheckpointSeconds = 0;
+
+  // Universe hash stamped into the in-progress resolved proof cache at proof
+  // start, so periodic checkpoints write files that pass the restart-time
+  // universe validation without waiting for the post-proof assignment.
+  std::string resolvedProofCacheUniverseHash;
 };
 
 // Auditable output of the proof stage. Pairs rejected by different complete
@@ -174,6 +243,11 @@ struct OfflineEquivalenceProofResult {
   // final proof-forest construction; negative/unknown answers are also cached.
   uint64_t exactPostRefinementComparisons = 0;
   uint64_t exactPostRefinementProved = 0;
+  // Key-level consolidation telemetry: raw probe slots collapsed into
+  // distinct-denotation slots, and the oracle answers reused across members.
+  uint64_t keyConsolidationRawSlots = 0;
+  uint64_t keyConsolidationSlots = 0;
+  uint64_t keyConsolidationExpanded = 0;
   uint64_t resolvedProofCacheHits = 0;
   uint64_t resolvedProofCacheRejected = 0;
   uint64_t pendingProofCacheAttempts = 0;

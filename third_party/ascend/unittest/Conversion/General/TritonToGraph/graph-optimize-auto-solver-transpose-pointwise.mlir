@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=2048 allow-online-semantic-enumeration=true' -o - | FileCheck %s
+// RUN: triton-opt %s --verify-each -graph-optimize='rule-mask=1024 allow-online-semantic-enumeration=true' -o - | FileCheck %s
 
 // No transpose/pointwise rewrite pattern is registered here. The generic
 // language enumerates witnessed TTIR operations and reuses the witnessed

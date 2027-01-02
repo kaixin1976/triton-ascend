@@ -83,6 +83,10 @@ struct SimtAnchorDescriptor {
 struct SimtAnchorPlan {
   llvm::SmallVector<SimtAnchorDescriptor, 0> anchors;
   CandidateLowerability kernelLowerability;
+  // NSA-style loaded-index dot recurrences keep rank-2 block loads on SIMD
+  // and move only the irregular rank-1 gathers into the local SIMT scope.
+  // Other kernels retain the legacy anchor behavior.
+  bool structuredLoadedIndexDotRecurrence = false;
 
   llvm::SmallVector<Operation *> materializableRoots() const;
 };

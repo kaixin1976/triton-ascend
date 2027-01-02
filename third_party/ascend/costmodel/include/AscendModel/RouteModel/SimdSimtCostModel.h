@@ -33,6 +33,7 @@ llvm::StringRef stringifySimdSimtCandidate(SimdSimtCandidateKind candidate);
 
 struct SimtAnchorFeatureSummary {
   int64_t count = 0;
+  bool structuredLoadedIndexDotRecurrence = false;
   std::vector<TriangularSolveFacts> triangularSolves;
   CandidateLowerability kernelLowerability;
 
@@ -145,6 +146,15 @@ struct SimdSimtCostReport {
     int64_t superblockFactor = 1;
     int64_t baseWarpCount = 0;
     int64_t runtimeSchedulingSlotCount = 0;
+    int64_t minimumRuntimeSchedulingSlotCount = 0;
+    int64_t maximumRuntimeSchedulingSlotCount = 0;
+    int64_t minimumRuntimeLoopIterations = 0;
+    int64_t maximumRuntimeLoopIterations = 0;
+    double minimumSelectionScore = 0.0;
+    double maximumSelectionScore = 0.0;
+    std::string dotUseSignature;
+    double selectionScoreScale = 1.0;
+    double schedulingSlotScale = 0.0;
     int64_t runtimePhysicalProgramCount = 0;
     double effectiveKernelLaunchSystemCycles = 0.0;
     double firstDispatchSystemCycles = 0.0;

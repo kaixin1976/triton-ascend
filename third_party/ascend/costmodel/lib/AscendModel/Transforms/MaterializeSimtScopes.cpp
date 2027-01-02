@@ -56,8 +56,9 @@ inline constexpr llvm::StringLiteral kScopeSuperblockFactorAttr =
     "ascend.scope_superblock.factor";
 
 static void setScopeExecutionAttrs(Operation *scopeOp, OpBuilder &builder,
-                                   int64_t superblockFactor) {
-  scopeOp->setAttr(kVectorModeAttr, builder.getStringAttr("simt"));
+                                   int64_t superblockFactor,
+                                   llvm::StringRef vectorMode = "simt") {
+  scopeOp->setAttr(kVectorModeAttr, builder.getStringAttr(vectorMode));
   scopeOp->setAttr("outline", builder.getUnitAttr());
   scopeOp->setAttr("noinline", builder.getUnitAttr());
   scopeOp->setAttr(kScopeSuperblockFactorAttr,
@@ -100,7 +101,8 @@ static LogicalResult wrapAnchorOperation(Operation *op,
 /// loads while keeping those loads outside, matching the hand-written scope.
 static LogicalResult wrapAnchorRange(ArrayRef<Operation *> ops,
                                      Operation *insertionPoint,
-                                     int64_t superblockFactor) {
+                                     int64_t superblockFactor,
+                                     llvm::StringRef vectorMode = "simt") {
   if (ops.empty())
     return success();
   Block *parent = insertionPoint ? insertionPoint->getBlock() : nullptr;
@@ -140,7 +142,7 @@ static LogicalResult wrapAnchorRange(ArrayRef<Operation *> ops,
   scopeState.addTypes(escapingTypes);
   scopeState.addRegion();
   Operation *scopeOp = builder.create(scopeState);
-  setScopeExecutionAttrs(scopeOp, builder, superblockFactor);
+  setScopeExecutionAttrs(scopeOp, builder, superblockFactor, vectorMode);
 
   Region &scopeRegion = scopeOp->getRegion(0);
   auto *scopeBody = new Block();
@@ -279,6 +281,86 @@ static void fuseCoBlockGatherRanges(SmallVector<PlannedRange> &anchorRanges) {
   anchorRanges = std::move(finalRanges);
 }
 
+static bool isIntegerIndexLoad(Operation *op) {
+  if (!op || op->getName().getStringRef() != "tt.load" ||
+      op->getNumResults() == 0)
+    return false;
+  Type type = op->getResult(0).getType();
+  if (auto tensorType = dyn_cast<RankedTensorType>(type))
+    type = tensorType.getElementType();
+  return isa<IntegerType, IndexType>(type);
+}
+
+static bool hasStructuredLoadedIndexTile(Operation *op) {
+  bool found = false;
+  op->walk([&](Operation *nested) {
+    if (nested->getName().getStringRef() != "tt.load" ||
+        nested->getNumResults() == 0)
+      return;
+    auto type = dyn_cast<RankedTensorType>(nested->getResult(0).getType());
+    if (type && type.hasStaticShape() && type.getRank() >= 2)
+      found = true;
+  });
+  return found;
+}
+
+// Structured Q/dO tiles need the same SIMD scope that a hand-written kernel
+// uses. Leaving these block loads in the unscoped parent makes the A5 lowering
+// create an unsupported GM-to-UB copy while the local LSE/delta SIMT scope is
+// being materialized. The range is bounded by the CSR index load and the
+// address chain of the first LSE/delta anchor.
+static LogicalResult materializeStructuredSimdScopes(const SimtAnchorPlan &plan) {
+  DenseMap<Block *, Operation *> firstSimtAddress;
+  for (const SimtAnchorDescriptor &anchor : plan.anchors) {
+    if (anchor.scopeOperations.empty())
+      continue;
+    Operation *first = anchor.scopeOperations.front();
+    Block *block = first->getBlock();
+    if (!block)
+      continue;
+    auto it = firstSimtAddress.find(block);
+    if (it == firstSimtAddress.end() || first->isBeforeInBlock(it->second))
+      firstSimtAddress[block] = first;
+  }
+
+  for (auto &[block, simtAddress] : firstSimtAddress) {
+    Operation *start = nullptr;
+    for (Operation &candidate : *block) {
+      if (&candidate == simtAddress)
+        break;
+      if (isIntegerIndexLoad(&candidate))
+        start = &candidate;
+    }
+    if (!start)
+      continue;
+
+    Operation *end = simtAddress->getPrevNode();
+    if (!end || !start->isBeforeInBlock(end))
+      continue;
+
+    SmallVector<Operation *> operations;
+    bool hasTile = false;
+    bool inRange = false;
+    for (Operation &candidate : *block) {
+      if (&candidate == start)
+        inRange = true;
+      if (!inRange)
+        continue;
+      operations.push_back(&candidate);
+      hasTile |= hasStructuredLoadedIndexTile(&candidate);
+      if (&candidate == end)
+        break;
+    }
+    if (operations.empty() || operations.back() != end || !hasTile)
+      continue;
+
+    if (failed(wrapAnchorRange(operations, start, /*superblockFactor=*/1,
+                               "simd")))
+      return failure();
+  }
+  return success();
+}
+
 } // namespace
 
 LogicalResult materializeSimtAnchorPlan(ModuleOp module,
@@ -287,6 +369,8 @@ LogicalResult materializeSimtAnchorPlan(ModuleOp module,
   if (!isSupportedSuperBlockFactor(superblockFactor))
     return module.emitError("SIMT scope superblock factor must be one of ")
            << kSupportedSuperBlockFactorsDescription;
+  if (failed(materializeStructuredSimdScopes(plan)))
+    return failure();
   SmallVector<Operation *> anchorOps;
   SmallVector<PlannedRange> anchorRanges;
   DenseSet<Operation *> coveredByRange;

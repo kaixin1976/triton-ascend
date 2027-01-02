@@ -2205,17 +2205,31 @@ def ttir_to_npubin(mod, metadata, opt):
                                                                            feedback.get("rejected_factors", []), opt,
                                                                            post_backend_candidate)
                 reroute_mod = _parse_ttir_text(route_neutral_ttir)
-                rerouted_linalg = ttir_to_linalg(reroute_mod, reroute_metadata, opt, named_ops=True)
+                reroute_opt = copy.copy(opt)
+                if post_backend_candidate == "all_simd":
+                    # The cross-route fallback is a whole-kernel SIMD compile.
+                    # Disable the Auto scope pass for this reroute so a stale
+                    # structured anchor cannot re-materialize all-SIMT scopes
+                    # after backend feedback selected SIMD.
+                    object.__setattr__(reroute_opt, "compile_mode", "simd")
+                    object.__setattr__(reroute_opt, "auto_simt_scope_mode", "off")
+                rerouted_linalg = ttir_to_linalg(reroute_mod, reroute_metadata, reroute_opt, named_ops=True)
                 reroute_dump = os.environ.get("TRITON_ASCEND_BACKEND_REROUTE_DUMP", "")
                 if reroute_dump:
                     Path(reroute_dump).write_text(rerouted_linalg, encoding="utf-8", newline="\n")
                 materialized_candidate = reroute_metadata.get("auto_simt_effective_kind")
+                if post_backend_candidate == "all_simd" and materialized_candidate is None:
+                    # SIMD reroutes disable the SIMD/SIMT selector entirely,
+                    # so there is no effective-kind attribute to publish.
+                    materialized_candidate = "all_simd"
+                    reroute_metadata["auto_simt_effective_kind"] = "all_simd"
                 if materialized_candidate != post_backend_candidate:
                     raise RuntimeError("backend resource reroute selected "
                                        f"{post_backend_candidate!r}, but route materialization produced "
                                        f"{materialized_candidate!r}")
                 rerouted_compile_input = rerouted_linalg
-                rerouted_binary = linalg_to_bin_enable_npu_compile_910_95(rerouted_compile_input, reroute_metadata, opt)
+                rerouted_binary = linalg_to_bin_enable_npu_compile_910_95(
+                    rerouted_compile_input, reroute_metadata, reroute_opt)
                 reroute_metadata["backend_superblock_factor_resources"] = {
                     str(factor): resource
                     for factor, resource in sorted(factor_resources.items())
@@ -2228,7 +2242,9 @@ def ttir_to_npubin(mod, metadata, opt):
                 metadata.clear()
                 metadata.update(reroute_metadata)
                 if opt.auto_simt_scope_dump:
-                    _write_text_atomically(opt.auto_simt_scope_dump, metadata["auto_simt_scope_report"])
+                    report_text = metadata.get("auto_simt_scope_report")
+                    if report_text:
+                        _write_text_atomically(opt.auto_simt_scope_dump, report_text)
                 return rerouted_binary
             metadata.pop("auto_simt_route_neutral_ttir", None)
             return chosen_binary

@@ -453,7 +453,8 @@ collectTriangularSolveScopeOperations(Operation *anchor,
 
 static llvm::SmallVector<Operation *, 0>
 collectLoadedIndexMemoryScopeOperations(Operation *anchor,
-                                       Operation *&insertionPoint) {
+                                       Operation *&insertionPoint,
+                                       bool structuredPattern) {
   llvm::SmallVector<Operation *, 0> result;
   insertionPoint = anchor;
   if (!anchor || !anchor->getBlock() || anchor->getNumOperands() == 0)
@@ -493,21 +494,45 @@ collectLoadedIndexMemoryScopeOperations(Operation *anchor,
     return {anchor};
 
   std::reverse(chain.begin(), chain.end());
-  insertionPoint = chain.front();
+  // NSA's address chain can be defined before a SIMD block load, while its
+  // final index operand may be produced after that load. Other kernels keep
+  // the original chain-head insertion point.
+  insertionPoint = structuredPattern ? anchor : chain.front();
 
   result = std::move(chain);
   result.push_back(anchor);
   return result;
 }
 
+static bool isIntegerIndexLoad(Operation *op) {
+  if (!op || op->getName().getStringRef() != "tt.load" ||
+      op->getNumResults() == 0)
+    return false;
+  Type type = op->getResult(0).getType();
+  if (auto tensorType = dyn_cast<RankedTensorType>(type))
+    type = tensorType.getElementType();
+  if (!isa<IntegerType, IndexType>(type))
+    return false;
+  return llvm::any_of(op->getResult(0).getUsers(), [](Operation *user) {
+    llvm::StringRef name = user->getName().getStringRef();
+    return name == "arith.extsi" || name == "arith.index_cast" ||
+           name == "arith.addi" || name == "arith.muli" ||
+           name == "arith.subi" || name == "tt.addptr" ||
+           name == "tt.make_tensor_ptr";
+  });
+}
+
 static std::optional<SimtAnchorDescriptor>
 analyzeAnchor(Operation *op, bool compileOn91095,
-              const llvm::DenseSet<Operation *> &unstructuredMemory) {
+              const llvm::DenseSet<Operation *> &unstructuredMemory,
+              bool structuredPattern) {
   if (!op)
     return std::nullopt;
   SimtAnchorDescriptor descriptor;
   descriptor.operation = op;
   llvm::StringRef name = op->getName().getStringRef();
+  if (structuredPattern && isIntegerIndexLoad(op))
+    return std::nullopt;
 
   if (name == "tt.gather") {
     descriptor.kind = SimtAnchorKind::DirectGather;
@@ -579,6 +604,29 @@ analyzeAnchor(Operation *op, bool compileOn91095,
     descriptor.kind = SimtAnchorKind::TriangularSolveLoop;
     descriptor.triangularSolve = analyzeTriangularSolveFacts(op);
   } else if (isLoadedIndexDependentMemoryOp(op)) {
+    // Loaded-index 2-D tiles are structured block loads used as dot inputs.
+    // They remain on the SIMD side of a mixed route. The irregular 1-D loads
+    // that consume the loaded query index, such as LSE and delta, are the
+    // local SIMT anchors. Keeping the block loads out of the anchor plan also
+    // prevents mergeSimtStageAnchors from treating the whole recurrence as a
+    // SIMT region.
+    if (op->getNumResults() > 0) {
+      Type resultType = op->getResult(0).getType();
+      if (structuredPattern && isa<IntegerType, IndexType>(resultType))
+        return std::nullopt;
+      if (auto tensorType = dyn_cast<RankedTensorType>(resultType))
+        if (tensorType.hasStaticShape()) {
+          if (structuredPattern && tensorType.getRank() >= 2)
+            return std::nullopt;
+          // A one-dimensional integer load is an index vector used to stage
+          // the subsequent block loads. It is part of the SIMD address path,
+          // whereas the floating-point LSE/delta gathers are local SIMT
+          // anchors.
+          if (structuredPattern && tensorType.getRank() == 1 &&
+              isa<IntegerType, IndexType>(tensorType.getElementType()))
+            return std::nullopt;
+        }
+    }
     descriptor.kind = SimtAnchorKind::LoadedIndexDependentMemory;
   } else if (unstructuredMemory.contains(op)) {
     descriptor.kind = SimtAnchorKind::UnstructuredMemory;
@@ -669,23 +717,47 @@ mlir::ascend::mergeSimtStageAnchors(const SimtAnchorPlan &plan,
     return std::nullopt;
 
   SimtAnchorDescriptor merged = *anchors.front();
-  merged.scopeOperations.clear();
-  bool inRange = false;
-  for (Operation &operation : *block) {
-    if (&operation == first)
-      inRange = true;
-    if (inRange) {
-      if (operation.hasTrait<OpTrait::IsTerminator>() ||
-          operation.hasTrait<OpTrait::IsIsolatedFromAbove>() ||
-          operation.getName().getStringRef() == "scope.scope" ||
-          operation.getName().getStringRef() == "scope.return")
-        return std::nullopt;
-      merged.scopeOperations.push_back(&operation);
+  if (!plan.structuredLoadedIndexDotRecurrence) {
+    bool inRange = false;
+    for (Operation &operation : *block) {
+      if (&operation == first)
+        inRange = true;
+      if (inRange) {
+        if (operation.hasTrait<OpTrait::IsTerminator>() ||
+            operation.hasTrait<OpTrait::IsIsolatedFromAbove>() ||
+            operation.getName().getStringRef() == "scope.scope" ||
+            operation.getName().getStringRef() == "scope.return")
+          return std::nullopt;
+        merged.scopeOperations.push_back(&operation);
+      }
+      if (&operation == last)
+        break;
     }
-    if (&operation == last)
-      break;
+    merged.scopeInsertionPoint = first;
+    return merged;
   }
-  merged.scopeInsertionPoint = first;
+
+  merged.scopeOperations.clear();
+  // Keep the exact union of the planned operations. Expanding to the whole
+  // block interval pulls unrelated SIMD work between two SIMT anchors into
+  // the scope, which changes the intended mixed schedule for kernels such as
+  // NSA where Q/dO block loads sit between LSE and delta gathers.
+  for (Operation &operation : *block) {
+    if (!selected.contains(&operation))
+      continue;
+    if (operation.hasTrait<OpTrait::IsTerminator>() ||
+        operation.hasTrait<OpTrait::IsIsolatedFromAbove>() ||
+        operation.getName().getStringRef() == "scope.scope" ||
+        operation.getName().getStringRef() == "scope.return")
+      return std::nullopt;
+    merged.scopeOperations.push_back(&operation);
+  }
+  if (merged.scopeOperations.empty())
+    return std::nullopt;
+  // Insert immediately before the last selected anchor. This keeps all
+  // dynamic index values used by the selected gathers in the dominating
+  // parent region while the exact selected operations are moved together.
+  merged.scopeInsertionPoint = last;
   return merged;
 }
 
@@ -708,7 +780,8 @@ bool mlir::ascend::hasSimtAnchorInBody(Operation *operation) {
         if (nested == operation)
           return WalkResult::advance();
         return analyzeAnchor(nested, /*compileOn91095=*/false,
-                             unstructuredMemory)
+                             unstructuredMemory,
+                             /*structuredPattern=*/false)
                    ? WalkResult::interrupt()
                    : WalkResult::advance();
       })
@@ -718,6 +791,36 @@ bool mlir::ascend::hasSimtAnchorInBody(Operation *operation) {
 SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
                                                       bool compileOn91095) {
   SimtAnchorPlan plan;
+  int64_t rankTwoLoadedIndexLoads = 0;
+  int64_t rankOneLoadedIndexFloatLoads = 0;
+  bool hasDotOperation = false;
+  int64_t loadedIndexLoadCount = 0;
+  module.walk<WalkOrder::PreOrder>([&](Operation *operation) {
+    llvm::StringRef name = operation->getName().getStringRef();
+    hasDotOperation |= name == "tt.dot";
+    if (name != "tt.load" || operation->getNumResults() == 0)
+      return;
+    auto tensorType = dyn_cast<RankedTensorType>(
+        operation->getResult(0).getType());
+    std::string scalarType = getScalarTypeName(
+        operation->getResult(0).getType());
+    const bool floatingLoad = scalarType == "f16" || scalarType == "bf16" ||
+                              scalarType == "f32";
+    if (floatingLoad)
+      ++loadedIndexLoadCount;
+    if (isLoadedIndexDependentMemoryOp(operation)) {
+      if (!floatingLoad)
+        ++loadedIndexLoadCount;
+      if (tensorType && tensorType.hasStaticShape() && tensorType.getRank() >= 2) {
+        ++rankTwoLoadedIndexLoads;
+        return;
+      }
+    }
+    if (scalarType == "f16" || scalarType == "bf16" || scalarType == "f32")
+      ++rankOneLoadedIndexFloatLoads;
+  });
+  plan.structuredLoadedIndexDotRecurrence =
+      hasDotOperation && loadedIndexLoadCount >= 4;
   // Kernel-wide SIMT unsupported-pattern deny list.  Two A5 failure patterns
   // crash below the anchor plan level, so no anchor-local lowerability check
   // can exclude them:
@@ -760,7 +863,8 @@ SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
     if (operationsInPlannedScope.contains(op))
       return WalkResult::skip();
     std::optional<SimtAnchorDescriptor> descriptor =
-        analyzeAnchor(op, compileOn91095, unstructuredMemory);
+        analyzeAnchor(op, compileOn91095, unstructuredMemory,
+                      plan.structuredLoadedIndexDotRecurrence);
     if (!descriptor)
       return WalkResult::advance();
 
@@ -774,7 +878,8 @@ SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
     } else if (descriptor->kind ==
                SimtAnchorKind::LoadedIndexDependentMemory) {
       descriptor->scopeOperations = collectLoadedIndexMemoryScopeOperations(
-          op, descriptor->scopeInsertionPoint);
+          op, descriptor->scopeInsertionPoint,
+          plan.structuredLoadedIndexDotRecurrence);
       if (descriptor->scopeOperations.empty()) {
         descriptor->materializable = false;
         descriptor->lowerability.mixed = false;

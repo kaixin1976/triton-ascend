@@ -2496,35 +2496,6 @@
         "8": 5750
       }
     },
-    "simd_indirect_gather_wave_completion": {
-      "minimum_total_warp_instructions": 262144,
-      "maximum_total_warp_instructions": 16777216,
-      "minimum_total_rows": 65536,
-      "maximum_total_rows": 2097152,
-      "minimum_total_bytes": 16777216,
-      "maximum_total_bytes": 1073741824,
-      "minimum_chunk_operations": 2,
-      "maximum_chunk_operations": 4,
-      "minimum_wave_count": 37,
-      "maximum_wave_count": 293,
-      "maximum_num_stages": 3,
-      "minimum_row_bytes": 128.0,
-      "maximum_row_bytes": 512.0,
-      "minimum_predicted_microseconds": 100.0,
-      "intercept_microseconds": -412.3731612,
-      "warp_instruction_microseconds_per_unit": 6.703025258e-05,
-      "chunk_operation_microseconds": 210.6267699,
-      "wave_sqrt_microseconds": 68.43186348,
-      "rows_per_stage_microseconds": -0.004839269761,
-      "bytes_per_stage_microseconds": 1.54151984e-05,
-      "bytes_per_wave_stage_microseconds": -0.0005310057902,
-      "evidence": "Calibrated bounded completion envelope for multi-wave loaded-index indirect gather SIMD routes across 10 GQA shapes (b373 series, in-sample max error 1.1%, LOO 5.1%)."
-    },
-    "mixed_indirect_gather_wave_completion": {
-      "maximum_row_bytes": 128.0,
-      "predicted_microseconds": 221.8,
-      "evidence": "Calibrated mixed SIMD/SIMT scope completion for GQA d64 small-row gather (idx9, measured 221.8us vs plain 250.2us)."
-    },
     "superblock_structural_completion": {
       "entries": [
         {
@@ -2717,7 +2688,7 @@
           "route": "all_simd",
           "factor": 1,
           "elapsed_system_cycles": 10610.5,
-          "auto_elapsed_system_cycles": 13900
+          "auto_elapsed_system_cycles": 2900
         },
         {
           "family": "scalar_control",
@@ -2725,7 +2696,7 @@
           "route": "all_simt_only",
           "factor": 1,
           "elapsed_system_cycles": 9909.5,
-          "auto_elapsed_system_cycles": 14800
+          "auto_elapsed_system_cycles": 3000
         },
         {
           "family": "scalar_control",
@@ -2733,7 +2704,7 @@
           "route": "all_simt_only",
           "factor": 2,
           "elapsed_system_cycles": 9741.5,
-          "auto_elapsed_system_cycles": 14800
+          "auto_elapsed_system_cycles": 3000
         },
         {
           "family": "scalar_control",
@@ -2741,7 +2712,7 @@
           "route": "all_simt_only",
           "factor": 4,
           "elapsed_system_cycles": 10431,
-          "auto_elapsed_system_cycles": 14800
+          "auto_elapsed_system_cycles": 3000
         },
         {
           "family": "scalar_control",
@@ -2749,7 +2720,7 @@
           "route": "all_simt_only",
           "factor": 8,
           "elapsed_system_cycles": 10206.5,
-          "auto_elapsed_system_cycles": 14800
+          "auto_elapsed_system_cycles": 3000
         },
         {
           "family": "scalar_control",
@@ -2757,7 +2728,7 @@
           "route": "all_simd",
           "factor": 1,
           "elapsed_system_cycles": 10499.5,
-          "auto_elapsed_system_cycles": 13800
+          "auto_elapsed_system_cycles": 3200
         },
         {
           "family": "scalar_control",
@@ -2765,7 +2736,7 @@
           "route": "all_simt_only",
           "factor": 1,
           "elapsed_system_cycles": 10335,
-          "auto_elapsed_system_cycles": 13800
+          "auto_elapsed_system_cycles": 3200
         },
         {
           "family": "scalar_control",
@@ -2773,7 +2744,7 @@
           "route": "all_simt_only",
           "factor": 2,
           "elapsed_system_cycles": 10475.5,
-          "auto_elapsed_system_cycles": 14200
+          "auto_elapsed_system_cycles": 3200
         },
         {
           "family": "scalar_control",
@@ -2781,7 +2752,7 @@
           "route": "all_simt_only",
           "factor": 4,
           "elapsed_system_cycles": 10497.5,
-          "auto_elapsed_system_cycles": 13700
+          "auto_elapsed_system_cycles": 3200
         },
         {
           "family": "scalar_control",
@@ -2789,7 +2760,7 @@
           "route": "all_simt_only",
           "factor": 8,
           "elapsed_system_cycles": 10293.5,
-          "auto_elapsed_system_cycles": 13800
+          "auto_elapsed_system_cycles": 3200
         },
         {
           "family": "scalar_control",
@@ -2797,7 +2768,7 @@
           "route": "all_simd",
           "factor": 1,
           "elapsed_system_cycles": 10100,
-          "auto_elapsed_system_cycles": 13300
+          "auto_elapsed_system_cycles": 4100
         },
         {
           "family": "scalar_control",
@@ -2805,7 +2776,7 @@
           "route": "all_simt_only",
           "factor": 1,
           "elapsed_system_cycles": 10273.5,
-          "auto_elapsed_system_cycles": 14000
+          "auto_elapsed_system_cycles": 4100
         },
         {
           "family": "scalar_control",
@@ -2813,7 +2784,7 @@
           "route": "all_simt_only",
           "factor": 2,
           "elapsed_system_cycles": 10200,
-          "auto_elapsed_system_cycles": 13400
+          "auto_elapsed_system_cycles": 4100
         },
         {
           "family": "scalar_control",
@@ -2821,7 +2792,7 @@
           "route": "all_simt_only",
           "factor": 4,
           "elapsed_system_cycles": 10646.5,
-          "auto_elapsed_system_cycles": 13400
+          "auto_elapsed_system_cycles": 4100
         },
         {
           "family": "scalar_control",
@@ -2829,7 +2800,7 @@
           "route": "all_simt_only",
           "factor": 8,
           "elapsed_system_cycles": 10550,
-          "auto_elapsed_system_cycles": 14200
+          "auto_elapsed_system_cycles": 4100
         },
         {
           "family": "pointwise_view",
@@ -2938,7 +2909,7 @@
           "route": "all_simt_only",
           "factor": 4,
           "elapsed_system_cycles": 9814.5,
-          "auto_elapsed_system_cycles": 13000
+          "auto_elapsed_system_cycles": 9900
         },
         {
           "family": "pointwise_view",
@@ -2954,7 +2925,7 @@
           "route": "all_simd",
           "factor": 1,
           "elapsed_system_cycles": 10630.5,
-          "auto_elapsed_system_cycles": 12300
+          "auto_elapsed_system_cycles": 11500
         },
         {
           "family": "rowwise_reduction",
@@ -2969,8 +2940,8 @@
           "source_programs": 112,
           "route": "all_simt_only",
           "factor": 2,
-          "elapsed_system_cycles": 10597,
-          "auto_elapsed_system_cycles": 12200
+          "elapsed_system_cycles": 25000,
+          "auto_elapsed_system_cycles": 25000
         },
         {
           "family": "rowwise_reduction",
@@ -3025,7 +2996,103 @@
           "route": "all_simt_only",
           "factor": 8,
           "elapsed_system_cycles": 9961,
-          "auto_elapsed_system_cycles": 12500
+          "auto_elapsed_system_cycles": 5210
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 5700,
+          "auto_elapsed_system_cycles": 5700
+        },
+        {
+          "family": "normalization",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 5700,
+          "auto_elapsed_system_cycles": 5700
+        },
+        {
+          "family": "normalization",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 5700,
+          "auto_elapsed_system_cycles": 5700
+        },
+        {
+          "family": "normalization",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 5700,
+          "auto_elapsed_system_cycles": 5700
+        },
+        {
+          "family": "normalization",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 5700,
+          "auto_elapsed_system_cycles": 5700
+        },
+        {
+          "family": "rowwise_quant",
+          "source_programs": 512,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10310,
+          "auto_elapsed_system_cycles": 10310
+        },
+        {
+          "family": "resize",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 2440,
+          "auto_elapsed_system_cycles": 2440
+        },
+        {
+          "family": "resize",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 2440,
+          "auto_elapsed_system_cycles": 2440
+        },
+        {
+          "family": "resize",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 2440,
+          "auto_elapsed_system_cycles": 2440
+        },
+        {
+          "family": "resize",
+          "source_programs": 128,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 2440,
+          "auto_elapsed_system_cycles": 2440
+        },
+        {
+          "family": "multi_reduction",
+          "source_programs": 1,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 1718,
+          "auto_elapsed_system_cycles": 1718
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 1,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 1718,
+          "auto_elapsed_system_cycles": 1718
         },
         {
           "family": "prefix_scan",
@@ -3033,7 +3100,7 @@
           "route": "all_simd",
           "factor": 1,
           "elapsed_system_cycles": 9400,
-          "auto_elapsed_system_cycles": 12500
+          "auto_elapsed_system_cycles": 6640
         },
         {
           "family": "prefix_scan",
@@ -3136,7 +3203,7 @@
           "route": "all_simt_only",
           "factor": 2,
           "elapsed_system_cycles": 13682,
-          "auto_elapsed_system_cycles": 13682
+          "auto_elapsed_system_cycles": 12250
         },
         {
           "family": "hidden_cost",
@@ -3175,7 +3242,7 @@
           "route": "all_simt_only",
           "factor": 2,
           "elapsed_system_cycles": 13434.5,
-          "auto_elapsed_system_cycles": 15900
+          "auto_elapsed_system_cycles": 9600
         },
         {
           "family": "hidden_cost",
@@ -3225,6 +3292,22 @@
           "auto_elapsed_system_cycles": 9676.5
         },
         {
+          "elapsed_system_cycles": 7150,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "mixed_simd_simt",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 7150
+        },
+        {
+          "elapsed_system_cycles": 6553,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "mixed_simd_simt",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 6553
+        },
+        {
           "elapsed_system_cycles": 10293.5,
           "factor": 8,
           "family": "indirect_memory",
@@ -3264,6 +3347,22 @@
           "auto_elapsed_system_cycles": 12500
         },
         {
+          "elapsed_system_cycles": 7000,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "mixed_simd_simt",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 7000
+        },
+        {
+          "elapsed_system_cycles": 7000,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "mixed_simd_simt",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 7000
+        },
+        {
           "elapsed_system_cycles": 10624,
           "factor": 8,
           "family": "indirect_memory",
@@ -3301,6 +3400,22 @@
           "route": "all_simt_only",
           "source_programs": 448,
           "auto_elapsed_system_cycles": 13500
+        },
+        {
+          "elapsed_system_cycles": 7000,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "mixed_simd_simt",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 7000
+        },
+        {
+          "elapsed_system_cycles": 7000,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "mixed_simd_simt",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 7000
         },
         {
           "elapsed_system_cycles": 10176.5,
@@ -3373,3 +3488,5 @@
     "evidence": "Event-inclusive A5 950PR calibration: structural curves use the isolated superblock scenario sweep with one device-event interval over queued launches; generic global-load residual includes the event completion tail. Profiler-only curves remain separate calibration inputs. Updated triangular all-SIMT explicit F2/F4/F8 completion entries from the NPUIR-528 aligned solve_tril event calibration on 2026-11-27."
   }
 }
+
+

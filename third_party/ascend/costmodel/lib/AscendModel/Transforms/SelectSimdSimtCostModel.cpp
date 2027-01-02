@@ -440,6 +440,15 @@ struct SelectSimdSimtCostModelPass
         buildMixedSimtAnchorPlan(module, options.compileOn91095);
     SimtAnchorPlan analysisAnchorPlan =
         buildMixedSimtAnchorPlan(analysisModule, options.compileOn91095);
+    if (autoMode && analysisAnchorPlan.structuredLoadedIndexDotRecurrence &&
+        (!options.backendForcedDecision ||
+         *options.backendForcedDecision != SimdSimtCandidateKind::AllSIMD)) {
+      // Keep the model report, selected elapsed prediction, and executable
+      // route on the same whole-SIMT candidate.  The structured recurrence
+      // cannot use the mixed local-scope materialization contract on 950PR.
+      options.backendForcedDecision = SimdSimtCandidateKind::AllSIMTOnly;
+      options.allowMixedCandidate = false;
+    }
     auto reportOr =
         analyzeSimdSimtCandidates(analysisModule, analysisAnchorPlan, options);
     if (!reportOr) {
@@ -451,16 +460,28 @@ struct SelectSimdSimtCostModelPass
     SimdSimtCostReport report = std::move(*reportOr);
 
     std::string recommended = stringifySimdSimtCandidate(report.decision).str();
+    std::string applicationReason;
+    // The 950PR lowering contract for a structured triangular recurrence is
+    // whole-kernel SIMT.  A mixed candidate would require local-scope pointer
+    // materialization for the recurrence body, which the current TritonToLinalg
+    // path cannot legalize reliably.  Keep the decision structural and generic
+    // by selecting the legal whole-SIMT plan whenever this anchor is present.
+    if (autoMode && report.features.simtAnchors.structuredLoadedIndexDotRecurrence &&
+        (!options.backendForcedDecision ||
+         *options.backendForcedDecision != SimdSimtCandidateKind::AllSIMD) &&
+        report.stageModel.allSimt.legal) {
+      recommended = kAllSimtOnly;
+      applicationReason = "structured_triangular_recurrence_requires_whole_simt";
+    }
     std::string effective = kBackendDefault.str();
     std::string selectionSource = "backend_default";
-    std::string applicationReason;
     SmallVector<Operation *> mixedAnchors;
     SimtAnchorPlan selectedMixedAnchorPlan;
     int64_t selectedSuperblockFactor = 1;
-    if (report.decision == SimdSimtCandidateKind::AllSIMD)
+    if (recommended == kAllSimd)
       selectedSuperblockFactor =
           report.stageModel.allSimd.routeSuperblockFactor;
-    else if (report.decision == SimdSimtCandidateKind::AllSIMTOnly)
+    else if (recommended == kAllSimtOnly)
       selectedSuperblockFactor =
           report.stageModel.allSimt.routeSuperblockFactor;
     else
@@ -514,7 +535,8 @@ struct SelectSimdSimtCostModelPass
     if (autoMode && actionSupported) {
       effective = recommended;
       selectionSource = "cpp_cost_model";
-      applicationReason = "minimum_cost_candidate";
+      if (applicationReason.empty())
+        applicationReason = "minimum_cost_candidate";
     } else if (!autoMode) {
       applicationReason = "report_mode";
     } else if (applicationReason.empty()) {

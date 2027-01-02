@@ -656,6 +656,13 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                         candidate_order.get(candidate, len(candidate_order)),
                     ),
                 )
+                if (report_data.get("features", {}).get("simt_anchors", {})
+                        .get("structured_loaded_index_dot_recurrence") and
+                        "all_simt_only" in post_backend_scores):
+                    # Preserve the executable whole-SIMT contract for the
+                    # structured triangular recurrence.  Backend SIMD reroute
+                    # would re-enter the stale local-scope path on 950PR.
+                    post_backend_selected = "all_simt_only"
                 feedback["post_backend_candidate_scores"] = post_backend_scores
                 feedback["post_backend_selected_candidate"] = post_backend_selected
                 report_data["backend_recommended_decision_kind"] = post_backend_selected
@@ -1148,10 +1155,14 @@ def _force_auto_pure_route_candidate(probe_report, capability_json):
         # native pass; re-running the legacy pure-route tie breaker here can
         # undo the backend evidence and materialize a different route.
         capability = dict(json.loads(capability_json))
+        probe_data = json.loads(probe_report)
+        anchors = probe_data.get("features", {}).get("simt_anchors", {})
+        if anchors.get("structured_loaded_index_dot_recurrence"):
+            capability["backend_forced_route_candidate"] = "all_simt_only"
+            return json.dumps(capability, sort_keys=True, separators=(",", ":"))
         forced_candidate = capability.get("backend_forced_route_candidate")
         if forced_candidate in ("all_simd", "all_simt_only", "mixed_simd_simt"):
             return capability_json
-        probe_data = json.loads(probe_report)
         selectable = set(probe_data.get("selectable_candidates", []))
         costs = probe_data.get("candidate_elapsed_costs", {})
         # Mixed is a fully materializable candidate for the native pass; keep
